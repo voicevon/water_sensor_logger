@@ -3,30 +3,26 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Water Logger 传感器分析诊断控制台</title>
-    <!-- 本地核心图表库与样式（0延迟、100%离线可用） -->
+    <title>Water Thermal Logger 热脉冲分析诊断控制台</title>
     <script src="/static/js/echarts.min.js"></script>
-    <link rel="stylesheet" href="/static/css/style.css?v=20261019_fix">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261128_v2">
 </head>
 <body>
 
     <header>
-        <h1><span>💧</span> Water Logger 传感器数据诊断仪表盘</h1>
+        <h1><span>🌡️</span> Water Thermal Logger 热脉冲液位诊断台</h1>
         <div class="header-right">
-            <!-- 当前激活站点指示牌（点击直接打开设置弹窗） -->
             <div class="station-tag" id="station-tag" onclick="openSettingsModal('station')" title="点击管理监测站点与采样参数">
                 <span>📍</span>
                 <span id="current-station-name">dongzhan</span>
                 <span style="font-size: 0.72rem; opacity: 0.7; margin-left: 2px;">⚙️</span>
             </div>
-            
-            <!-- 运行状态指示 -->
+
             <div class="status">
                 <span class="status-dot" id="status-dot"></span>
                 <span id="status-text">就绪</span>
             </div>
 
-            <!-- 核心配置中心弹出按钮 -->
             <button class="settings-entry-btn" id="btn-open-settings" onclick="openSettingsModal()" title="打开控制中心与系统设置">
                 <span style="font-size: 1.05rem;">⚙️</span>
                 <span>配置中心</span>
@@ -35,133 +31,89 @@
     </header>
 
     <div class="main-container">
-        <!-- 侧边参数控制器 -->
         <div class="sidebar">
             <div class="control-group">
                 <div class="section-title">观测通道</div>
                 <div class="channel-tabs">
-                    <button class="tab-btn active" onclick="switchChannel(1)">次氯酸钠</button>
-                    <button class="tab-btn" onclick="switchChannel(2)">碳源</button>
-                    <button class="tab-btn" onclick="switchChannel(3)">铁盐</button>
+                    <button class="tab-btn active" onclick="switchChannel(1)">CH1 碳源</button>
+                    <button class="tab-btn" onclick="switchChannel(2)">CH2 次氯酸钠</button>
+                    <button class="tab-btn" onclick="switchChannel(3)">CH3 聚合氯化铁</button>
                 </div>
             </div>
 
             <div class="control-group">
                 <div class="section-title">数据源配置</div>
-                <label for="date-select">选择日志日期</label>
-                <select id="date-select" onchange="fetchData()">
-                    <!-- 动态加载 -->
-                </select>
+                <label for="date-select">选择热脉冲日志日期</label>
+                <select id="date-select" onchange="fetchData()"></select>
             </div>
 
             <div class="control-group">
-                <div class="section-title">选择算法</div>
-                <select id="algo-select">
-                    <option value="dynamic">动态阈值</option>
-                    <option value="discrete">离散方差</option>
-                    <option value="envelope">包络范围</option>
+                <div class="section-title">离线热脉冲算法实验室</div>
+                <label for="preset-select">探头封装预设</label>
+                <select id="preset-select" onchange="applyPreset(this.value)">
+                    <option value="steel">0.5mm 不锈钢 (0→10/30s, 52%/46%)</option>
+                    <option value="ceramic">2.0mm 陶瓷管 (10→30/60s, 75%/70%)</option>
+                    <option value="custom">自定义参数</option>
                 </select>
             </div>
 
-            <div class="control-group" style="gap: 16px;">
-                <div class="section-title">算法调参</div>
-                
-                <!-- 动态阈值 参数 -->
-                <div id="param-group-dynamic" class="param-group">
-                    <div class="slider-container">
-                        <label>门限偏移量 (Offset) <span class="slider-val" id="offset-val">3,200</span></label>
-                        <input type="range" id="offset-slider" min="-50000" max="50000" step="500" value="3200" oninput="updateSliderLabel('offset', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>均值滤波窗口 (MA Window) <span class="slider-val" id="ma-val">50 秒</span></label>
-                        <input type="range" id="ma-slider" min="5" max="150" step="5" value="50" oninput="updateSliderLabel('ma', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>基准线滑窗 (Baseline Window) <span class="slider-val" id="base-val">200 秒</span></label>
-                        <input type="range" id="base-slider" min="50" max="500" step="10" value="200" oninput="updateSliderLabel('base', this.value)" onchange="fetchData()">
-                    </div>
+            <div class="control-group" style="gap: 12px;">
+                <div class="slider-container">
+                    <label>冷却跳过窗口 (cool_skip) <span class="slider-val" id="skip-val">0 秒</span></label>
+                    <input type="range" id="skip-slider" min="0" max="20" step="1" value="0" oninput="onThermalParamInput()" onchange="fetchData()">
                 </div>
-
-                <!-- 离散方差 参数 -->
-                <div id="param-group-discrete" class="param-group" style="display: none;">
-                    <div class="slider-container">
-                        <label>基线均值窗口 <span class="slider-val" id="var-base-val">200 秒</span></label>
-                        <input type="range" id="var-base-slider" min="50" max="500" step="10" value="200" oninput="updateSliderLabel('var-base', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>方差平滑窗口 <span class="slider-val" id="var-ma-val">30 秒</span></label>
-                        <input type="range" id="var-ma-slider" min="5" max="150" step="5" value="30" oninput="updateSliderLabel('var-ma', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>方差触发阈值 <span class="slider-val" id="var-thresh-val">500,000</span></label>
-                        <input type="range" id="var-thresh-slider" min="0" max="5000000" step="10000" value="500000" oninput="updateSliderLabel('var-thresh', this.value)" onchange="fetchData()">
-                    </div>
+                <div class="slider-container">
+                    <label>中点采样时刻 (cool_mid) <span class="slider-val" id="mid-val">10 秒</span></label>
+                    <input type="range" id="mid-slider" min="5" max="45" step="1" value="10" oninput="onThermalParamInput()" onchange="fetchData()">
                 </div>
-
-                <div id="param-group-envelope" class="param-group" style="display: none;">
-                    <div class="slider-container">
-                        <label>包络窗口大小 <span class="slider-val" id="env-window-val">30 秒</span></label>
-                        <input type="range" id="env-window-slider" min="10" max="200" step="5" value="30" oninput="updateSliderLabel('env-window', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>基准线上升窗口 (Up) <span class="slider-val" id="env-dry-window-up-val">1000 秒</span></label>
-                        <input type="range" id="env-dry-window-up-slider" min="10" max="10000" step="10" value="1000" oninput="updateSliderLabel('env-dry-window-up', this.value); syncDownWindow(this.value);" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>基准线下降窗口 (Down) <span class="slider-val" id="env-dry-window-down-val">1000 秒</span></label>
-                        <input type="range" id="env-dry-window-down-slider" min="10" max="10000" step="10" value="1000" oninput="updateSliderLabel('env-dry-window-down', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>上触发偏移量 <span class="slider-val" id="env-upper-offset-val">5,000</span></label>
-                        <input type="range" id="env-upper-offset-slider" min="100" max="50000" step="500" value="5000" oninput="updateSliderLabel('env-upper-offset', this.value)" onchange="fetchData()">
-                    </div>
-                    <div class="slider-container">
-                        <label>下触发偏移量 <span class="slider-val" id="env-lower-offset-val">3,000</span></label>
-                        <input type="range" id="env-lower-offset-slider" min="100" max="50000" step="500" value="3000" oninput="updateSliderLabel('env-lower-offset', this.value)" onchange="fetchData()">
-                    </div>
+                <div class="slider-container">
+                    <label>终点采样时刻 (cool_end) <span class="slider-val" id="end-val">30 秒</span></label>
+                    <input type="range" id="end-slider" min="15" max="90" step="5" value="30" oninput="onThermalParamInput()" onchange="fetchData()">
+                </div>
+                <div class="slider-container">
+                    <label>有液阈值 (ratio_liquid) <span class="slider-val" id="rliq-val">52%</span></label>
+                    <input type="range" id="rliq-slider" min="25" max="90" step="1" value="52" oninput="onThermalParamInput()" onchange="fetchData()">
+                </div>
+                <div class="slider-container">
+                    <label>空管阈值 (ratio_empty) <span class="slider-val" id="remp-val">46%</span></label>
+                    <input type="range" id="remp-slider" min="20" max="85" step="1" value="46" oninput="onThermalParamInput()" onchange="fetchData()">
                 </div>
             </div>
 
             <div class="control-group">
                 <div class="section-title">渲染选项</div>
-                <label for="downsample-select">降采样频率 (优化卡顿)</label>
+                <label for="downsample-select">降采样频率</label>
                 <select id="downsample-select" onchange="fetchData()">
-                    <option value="1">1:1 (保留全部点)</option>
-                    <option value="5">1:5 (更平滑)</option>
-                    <option value="10" selected>1:10 (建议，超快加载)</option>
-                    <option value="30">1:30 (适用于月度大跨度)</option>
+                    <option value="1" selected>1:1 (1Hz 完整脉冲曲线)</option>
+                    <option value="2">1:2</option>
+                    <option value="5">1:5</option>
+                    <option value="10">1:10 (全天全景)</option>
                 </select>
             </div>
 
-            <button class="apply-btn" onclick="fetchData()">运行算法 &amp; 重新计算</button>
+            <button class="apply-btn" onclick="fetchData()">运行离线重演 &amp; 刷新曲线</button>
         </div>
 
-        <!-- 右侧图表分析区域 -->
         <div class="content-area">
             <div class="chart-card" id="chart-card">
-                <!-- 图表顶部控制栏 -->
                 <div class="chart-top-bar">
                     <div class="chart-top-left">
-                        <span class="chart-card-title">📈 运行曲线推演</span>
+                        <span class="chart-card-title">📈 热脉冲三联图（温度+加热区间 / 衰减比+状态 / 5V母线）</span>
                     </div>
                     <div class="chart-top-actions">
-                        <!-- 实时追加角标 -->
                         <div class="live-badge" id="live-badge">
                             <span class="blink-dot"></span>
                             <span id="live-count-text">LIVE · +0 pts</span>
                         </div>
-
-                        <!-- 图表配置快捷入口 -->
-                        <button class="chart-pill-btn" onclick="openSettingsModal('chart')" title="打开图表坐标轴与照片显示设置">
+                        <button class="chart-pill-btn" onclick="openSettingsModal('chart')" title="打开图表与照片设置">
                             <span class="pill-icon">⚙️</span>
                             <span class="pill-text">图表设置</span>
                         </button>
                     </div>
                 </div>
-                <div id="chart"></div>
+                <div id="chart" style="width: 100%; height: 600px;"></div>
             </div>
 
-            <!-- 照片记录条 -->
             <div class="photo-card" id="photo-card" style="display: none;">
                 <div class="photo-header">
                     <div class="section-title">📷 照片记录</div>
@@ -170,56 +122,49 @@
                 <div class="photo-strip" id="photo-strip"></div>
             </div>
 
-            <!-- 数据快报行 -->
             <div class="metrics-row">
                 <div class="metric-card" id="mc-state">
-                    <div class="metric-title">当前有水状态</div>
+                    <div class="metric-title">固件 / 重演状态</div>
                     <div class="metric-val" style="margin-top: 4px;">
-                        <span id="current-state-tag" class="state-tag dry">无水 (DRY)</span>
+                        <span id="current-state-tag" class="state-tag dry">等待 (WAIT)</span>
                     </div>
                 </div>
-                <div class="metric-card" id="mc-raw">
-                    <div class="metric-title">原始值电容量程</div>
-                    <div class="metric-val" id="metric-raw-range">--</div>
+                <div class="metric-card" id="mc-temp">
+                    <div class="metric-title">当前通道温度范围</div>
+                    <div class="metric-val" id="metric-temp-range">--</div>
                 </div>
-                <div class="metric-card" id="mc-filtered">
-                    <div class="metric-title">滤波后电容峰值</div>
-                    <div class="metric-val" id="metric-filtered-max" style="color: var(--accent-green);">--</div>
+                <div class="metric-card" id="mc-ratio">
+                    <div class="metric-title">最新衰减比 (固件 / 重演)</div>
+                    <div class="metric-val" id="metric-ratio-latest" style="color: var(--accent-green);">--</div>
                 </div>
                 <div class="metric-card" id="mc-pts">
-                    <div class="metric-title">加载数据秒数</div>
+                    <div class="metric-title">脉冲周期 / 数据点数</div>
                     <div class="metric-val" id="metric-points-count" style="color: var(--accent-cyan);">--</div>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- 照片放大弹窗 -->
     <div class="photo-modal" id="photo-modal" onclick="closePhotoModal()">
         <img id="photo-modal-img" src="" alt="photo">
         <div class="photo-modal-time" id="photo-modal-time"></div>
     </div>
 
-    <!-- 曲线上照片悬停 tooltip 式放大 -->
     <div id="photo-hover">
         <img id="photo-hover-img" src="" alt="photo preview">
         <div class="photo-hover-time" id="photo-hover-time"></div>
     </div>
 
-    <!-- ============================================================ -->
-    <!--  系统配置与控制中心弹出页面 (Settings Center Modal)          -->
-    <!-- ============================================================ -->
     <div class="settings-modal-backdrop" id="settings-modal" onclick="onBackdropClick(event)">
         <div class="settings-dialog" role="dialog" aria-modal="true">
             <div class="settings-header">
                 <div class="settings-title-group">
                     <h2><span>⚙️</span> 控制中心与系统配置</h2>
-                    <p>集中管理监测站点、现场相机、实时数据流与图表呈现，主界面保持极致清爽</p>
+                    <p>集中管理监测站点、现场相机、SSE 实时直播与图表显示</p>
                 </div>
                 <button class="settings-close-btn" onclick="closeSettingsModal()" title="关闭 (ESC)">✕</button>
             </div>
 
-            <!-- 顶部快捷切换分类 -->
             <div class="settings-nav-tabs">
                 <button class="settings-tab-btn active" id="tab-btn-all" onclick="switchSettingsTab('all')">📋 全部配置</button>
                 <button class="settings-tab-btn" id="tab-btn-station" onclick="switchSettingsTab('station')">📍 监测站点</button>
@@ -228,52 +173,33 @@
             </div>
 
             <div class="settings-body">
-                <!-- 模块 1：监测站点配置 -->
                 <div class="settings-section-card" id="sec-station">
-                    <div class="settings-section-title">
-                        <span>📍</span>
-                        <span>监测站点与采样参数</span>
-                    </div>
+                    <div class="settings-section-title"><span>📍</span><span>监测站点与采样参数</span></div>
                     <div class="settings-row">
                         <div class="settings-row-info">
                             <div class="settings-row-title">当前目标站点 (Station Name)</div>
-                            <div class="settings-row-desc">修改后将保存至配置文件，并立即向 MQTT (water/sensor/start) 发送激活指令</div>
+                            <div class="settings-row-desc">保存后立即向 water/sensor/start 下发 1Hz 热脉冲上报指令</div>
                         </div>
                         <div style="display: flex; gap: 8px; align-items: center; min-width: 260px;">
-                            <input type="text" id="station-name-input" value="dongzhan" style="flex: 1; background: rgba(255,255,255,0.06); border: 1px solid var(--card-border); color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.85rem;" placeholder="如 dongzhan">
+                            <input type="text" id="station-name-input" value="dongzhan" style="flex: 1; background: rgba(255,255,255,0.06); border: 1px solid var(--card-border); color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.85rem;">
                             <button class="apply-btn" id="btn-save-station" style="width: auto; padding: 8px 14px; margin-top: 0; white-space: nowrap; font-size: 0.82rem;" onclick="saveStationConfig()">更新激活</button>
-                        </div>
-                    </div>
-                    <div class="settings-row">
-                        <div class="settings-row-info">
-                            <div class="settings-row-title">传感器采样频率</div>
-                            <div class="settings-row-desc">硬件端以该时间间隔高频上报三通道电容数据</div>
-                        </div>
-                        <div style="font-size: 0.85rem; font-weight: 600; color: var(--accent-cyan); font-family: 'Outfit', monospace;">
-                            1 秒 / 次 (高频连续采样)
                         </div>
                     </div>
                 </div>
 
-                <!-- 模块 2：相机拍摄与抓拍控制 -->
                 <div class="settings-section-card" id="sec-camera">
-                    <div class="settings-section-title">
-                        <span>📷</span>
-                        <span>现场相机与照片拍摄</span>
-                    </div>
+                    <div class="settings-section-title"><span>📷</span><span>现场相机与照片拍摄</span></div>
                     <div class="settings-row">
                         <div class="settings-row-info">
                             <div class="settings-row-title">远程即时抓拍</div>
-                            <div class="settings-row-desc">向 MQTT (water/photo/take) 广播拍照指令，相机拍摄后将图片回传并归档</div>
+                            <div class="settings-row-desc">向 water/photo/take 发送拍照指令并自动归档</div>
                         </div>
-                        <div>
-                            <button class="capture-btn" id="capture-btn" onclick="triggerCapture()">📷 立即拍摄一张</button>
-                        </div>
+                        <div><button class="capture-btn" id="capture-btn" onclick="triggerCapture()">📷 立即拍摄一张</button></div>
                     </div>
                     <div class="settings-row">
                         <div class="settings-row-info">
                             <div class="settings-row-title">定时自动拍照 (10分钟/次)</div>
-                            <div class="settings-row-desc">由 Python 服务端后台常驻定时调度，即使关闭浏览器页面也能持续自动抓拍</div>
+                            <div class="settings-row-desc">由服务端后台定时调度</div>
                         </div>
                         <div>
                             <label class="auto-capture-toggle" id="auto-capture-toggle" onclick="toggleAutoCapture()">
@@ -287,16 +213,12 @@
                     </div>
                 </div>
 
-                <!-- 模块 3：实时直播与数据同步 -->
                 <div class="settings-section-card" id="sec-live">
-                    <div class="settings-section-title">
-                        <span>📡</span>
-                        <span>实时数据直播与流式推送</span>
-                    </div>
+                    <div class="settings-section-title"><span>📡</span><span>实时数据直播 (SSE)</span></div>
                     <div class="settings-row">
                         <div class="settings-row-info">
-                            <div class="settings-row-title">实时数据直播 (SSE)</div>
-                            <div class="settings-row-desc">建立服务器发送事件链路，现场传感器每秒最新采集点动态追加到当前折线图中</div>
+                            <div class="settings-row-title">实时追加最新热脉冲数据</div>
+                            <div class="settings-row-desc">每秒实时推送温度、加热状态与重演衰减比</div>
                         </div>
                         <div>
                             <div class="live-toggle" id="live-toggle" onclick="toggleLiveMode()">
@@ -310,40 +232,12 @@
                     </div>
                 </div>
 
-                <!-- 模块 4：图表坐标轴与视觉显示 -->
                 <div class="settings-section-card" id="sec-chart">
-                    <div class="settings-section-title">
-                        <span>📈</span>
-                        <span>图表呈现与坐标轴控制</span>
-                    </div>
-                    <div class="settings-row">
-                        <div class="settings-row-info">
-                            <div class="settings-row-title">X 轴时间推进模式</div>
-                            <div class="settings-row-desc" id="sidebar-x-desc">关: 左侧固定全景压缩（从 0 时刻自适应容纳全天数据）；开: 自动滚屏（窗口平移追踪最新300点）</div>
-                        </div>
-                        <div>
-                            <label class="switch">
-                                <input type="checkbox" id="sidebar-x-scroll-toggle" onchange="setAutoScroll(this.checked)">
-                                <span class="switch-slider"></span>
-                            </label>
-                        </div>
-                    </div>
-                    <div class="settings-row">
-                        <div class="settings-row-info">
-                            <div class="settings-row-title">锁定 Y 轴比例尺</div>
-                            <div class="settings-row-desc" id="sidebar-y-desc">关: 随数据上下限自适应拉伸；开: 冻结固定当前刻度范围，避免数据波动引起颠簸</div>
-                        </div>
-                        <div>
-                            <label class="switch">
-                                <input type="checkbox" id="sidebar-y-lock-toggle" onchange="setYScaleLock(this.checked)">
-                                <span class="switch-slider"></span>
-                            </label>
-                        </div>
-                    </div>
+                    <div class="settings-section-title"><span>📈</span><span>图表显示选项</span></div>
                     <div class="settings-row">
                         <div class="settings-row-info">
                             <div class="settings-row-title">图表曲线上显示现场照片标记</div>
-                            <div class="settings-row-desc" id="sidebar-photo-desc">在原始值折线上打出拍照标记图标，鼠标移动悬停时可浮窗放大预览照片</div>
+                            <div class="settings-row-desc">在温度曲线上显示抓拍照片标记</div>
                         </div>
                         <div>
                             <label class="switch">
@@ -356,14 +250,12 @@
             </div>
 
             <div class="settings-footer">
-                <div class="settings-footer-tip">
-                    <span>💡 提示：所有配置项均已接入本地状态记忆，下次打开自动保留您的偏好。</span>
-                </div>
+                <div class="settings-footer-tip"><span>💡 Thermal Pulse v2 全栈统一协议</span></div>
                 <button class="settings-save-done-btn" onclick="closeSettingsModal()">完成并关闭</button>
             </div>
         </div>
     </div>
 
-    <script type="module" src="/static/js/app.js?v=20261019_fix"></script>
+    <script type="module" src="/static/js/app.js?v=20261128_v2"></script>
 </body>
 </html>

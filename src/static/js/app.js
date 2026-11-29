@@ -1,745 +1,284 @@
 /**
- * app.js - 主入口模块与核心状态协调器
+ * app.js - Water Thermal Logger 主控制入口 (Thermal Pulse v2)
  */
+import * as api from './api.js';
+import * as chart from './chart.js';
+import * as modal from './modal.js';
 
-import {
-    openSettingsModal,
-    closeSettingsModal,
-    onBackdropClick,
-    switchSettingsTab,
-    openPhotoModal,
-    closePhotoModal,
-    showPhotoHover,
-    hidePhotoHover,
-    initModalListeners
-} from './modal.js?v=20261019_fix';
+const PRESETS = {
+    steel: { cool_skip: 0, cool_mid: 10, cool_end: 30, ratio_liquid: 52, ratio_empty: 46 },
+    ceramic: { cool_skip: 10, cool_mid: 30, cool_end: 60, ratio_liquid: 75, ratio_empty: 70 }
+};
 
-import {
-    todayLocal,
-    fetchDates,
-    fetchPhotos as apiFetchPhotos,
-    fetchStationConfig,
-    saveStationConfig as apiSaveStationConfig,
-    requestImmediateCapture,
-    loadAutoCaptureState,
-    setAutoCaptureState,
-    fetchHistoryData,
-    createEventSourceStream
-} from './api.js?v=20261019_fix';
+const STATE_MAP = {
+    0: { text: '空管 (EMPTY)', cls: 'dry' },
+    1: { text: '有液 (LIQUID)', cls: 'wet' },
+    2: { text: '等待 (WAIT)', cls: 'dry' },
+    3: { text: '故障 (FAULT)', cls: 'wet' }
+};
 
-import {
-    initChartDom,
-    renderChart as chartRender,
-    appendToChart as chartAppend,
-    autoScrollDataZoom,
-    setManualLeftValue,
-    getManualLeftValue,
-    applyYScaleToChart,
-    lockCurrentYBounds,
-    refreshPhotoMarks,
-    updateMetrics
-} from './chart.js?v=20261019_fix';
-
-// ============================================================
-//  全局响应状态
-// ============================================================
 let currentChannel = 1;
-let myChart = null;
-let cachedData = null;
+let currentData = null;
+let liveMode = false;
+let liveEventSource = null;
+let liveAddedCount = 0;
 
-// 实时模式状态
-let isLiveMode = false;
-let eventSource = null;
-let liveAppendCount = 0;
-let liveData = null;
-
-// 照片记录状态
-let allPhotos = [];
-let currentPhotos = [];
-let currentPhotosTotal = 0;
-let photoPollTimer = null;
-
-// X 轴与 Y 轴显示状态
-let autoScrollX = false;
-let isYScaleLocked = false;
-let lockedYMin = null;
-let lockedYMax = null;
-let showChartPhotos = true;
-let lastLoadedDate = null;
-
-// ============================================================
-//  UI 状态同步辅助
-// ============================================================
-function getChartRenderState() {
+function getThermalParams() {
     return {
-        currentChannel,
-        algorithm: document.getElementById('algo-select') ? document.getElementById('algo-select').value : 'dynamic',
-        isYScaleLocked,
-        lockedYMin,
-        lockedYMax,
-        isLiveMode,
-        autoScrollX,
-        showChartPhotos,
-        allPhotos,
-        envUpperOffset: parseFloat(document.getElementById('env-upper-offset-slider')?.value || 5000),
-        envLowerOffset: parseFloat(document.getElementById('env-lower-offset-slider')?.value || 3000)
+        cool_skip: Number(document.getElementById('skip-slider')?.value || 0),
+        cool_mid: Number(document.getElementById('mid-slider')?.value || 10),
+        cool_end: Number(document.getElementById('end-slider')?.value || 30),
+        ratio_liquid: Number(document.getElementById('rliq-slider')?.value || 52) / 100.0,
+        ratio_empty: Number(document.getElementById('remp-slider')?.value || 46) / 100.0,
+        downsample: Number(document.getElementById('downsample-select')?.value || 1)
     };
 }
 
-export function setAutoScroll(enabled) {
-    autoScrollX = !!enabled;
-    if (autoScrollX) {
-        setManualLeftValue(null);
+function updateParamLabels() {
+    const skipEl = document.getElementById('skip-val');
+    const midEl = document.getElementById('mid-val');
+    const endEl = document.getElementById('end-val');
+    const rliqEl = document.getElementById('rliq-val');
+    const rempEl = document.getElementById('remp-val');
+    if (skipEl) skipEl.textContent = `${document.getElementById('skip-slider').value} 秒`;
+    if (midEl) midEl.textContent = `${document.getElementById('mid-slider').value} 秒`;
+    if (endEl) endEl.textContent = `${document.getElementById('end-slider').value} 秒`;
+    if (rliqEl) rliqEl.textContent = `${document.getElementById('rliq-slider').value}%`;
+    if (rempEl) rempEl.textContent = `${document.getElementById('remp-slider').value}%`;
+}
+
+function updateMetrics() {
+    if (!currentData) return;
+    const ch = currentData[`ch${currentChannel}`];
+    if (!ch) return;
+
+    const validTemps = (ch.temp || []).filter(v => v !== null && v !== undefined);
+    const tempEl = document.getElementById('metric-temp-range');
+    if (tempEl) {
+        tempEl.textContent = validTemps.length > 0
+            ? `${Math.min(...validTemps).toFixed(2)} ~ ${Math.max(...validTemps).toFixed(2)} ℃`
+            : '--';
     }
-    updateScrollUI();
-    saveConfig();
-    
-    if (myChart) {
-        const option = myChart.getOption();
-        const timestamps = (option.xAxis && option.xAxis[0].data) ? option.xAxis[0].data : [];
-        autoScrollDataZoom(myChart, timestamps.length, autoScrollX, timestamps);
+
+    const lastFwR = [...(ch.fw_ratio || [])].reverse().find(v => v !== null && v !== undefined);
+    const lastSimR = [...(ch.sim_ratio || [])].reverse().find(v => v !== null && v !== undefined);
+    const ratioEl = document.getElementById('metric-ratio-latest');
+    if (ratioEl) {
+        const fwStr = lastFwR !== undefined ? `${Number(lastFwR).toFixed(1)}%` : '--';
+        const simStr = lastSimR !== undefined ? `${Number(lastSimR).toFixed(1)}%` : '--';
+        ratioEl.textContent = `${fwStr} / ${simStr}`;
     }
-}
 
-export function toggleAutoScroll() {
-    setAutoScroll(!autoScrollX);
-}
-
-export function updateScrollUI() {
-    const btn = document.getElementById('btn-x-scroll');
-    const text = document.getElementById('btn-x-scroll-text');
-    const toggle = document.getElementById('sidebar-x-scroll-toggle');
-    const desc = document.getElementById('sidebar-x-desc');
-    const manualLeft = getManualLeftValue();
-
-    if (autoScrollX) {
-        if (btn) {
-            btn.classList.remove('active');
-            btn.classList.add('scrolling');
-        }
-        if (text) text.innerText = 'X轴自动滚屏(300点)';
-        if (toggle) toggle.checked = true;
-        if (desc) desc.innerText = '开: 追踪最新300点';
-    } else {
-        if (btn) {
-            btn.classList.add('active');
-            btn.classList.remove('scrolling');
-        }
-        if (text) text.innerText = manualLeft ? `左侧锁定 (${manualLeft})` : '左侧固定(全景压缩)';
-        if (toggle) toggle.checked = false;
-        if (desc) desc.innerText = manualLeft ? `关: 锁定自 ${manualLeft}，右侧自动填充` : '关: 左侧固定全景压缩';
+    const ptsEl = document.getElementById('metric-points-count');
+    if (ptsEl) {
+        const cyc = (ch.cycles || []).length;
+        ptsEl.textContent = `${cyc} 周期 / ${currentData.total_points || 0} 秒`;
     }
-}
 
-export function setYScaleLock(locked) {
-    isYScaleLocked = !!locked;
-    if (isYScaleLocked) {
-        const bounds = lockCurrentYBounds(isLiveMode && liveData ? liveData : cachedData, currentChannel);
-        lockedYMin = bounds.min;
-        lockedYMax = bounds.max;
-    } else {
-        lockedYMin = null;
-        lockedYMax = null;
-    }
-    updateYScaleUI();
-    saveConfig();
-    applyYScaleToChart(myChart, isYScaleLocked, lockedYMin, lockedYMax);
-}
-
-export function toggleYScaleLock() {
-    setYScaleLock(!isYScaleLocked);
-}
-
-export function updateYScaleUI() {
-    const btn = document.getElementById('btn-y-scale');
-    const icon = document.getElementById('btn-y-scale-icon');
-    const text = document.getElementById('btn-y-scale-text');
-    const toggle = document.getElementById('sidebar-y-lock-toggle');
-    const desc = document.getElementById('sidebar-y-desc');
-
-    if (isYScaleLocked) {
-        if (btn) btn.classList.add('locked');
-        if (icon) icon.innerText = '🔒';
-        if (text) text.innerText = lockedYMin !== null ? `Y轴已锁定 (${lockedYMin.toLocaleString()} ~ ${lockedYMax.toLocaleString()})` : 'Y轴已锁定';
-        if (toggle) toggle.checked = true;
-        if (desc) desc.innerText = lockedYMin !== null ? `开: [${lockedYMin.toLocaleString()} ~ ${lockedYMax.toLocaleString()}]` : '开: 锁定当前刻度';
-    } else {
-        if (btn) btn.classList.remove('locked');
-        if (icon) icon.innerText = '🔓';
-        if (text) text.innerText = 'Y轴自适应';
-        if (toggle) toggle.checked = false;
-        if (desc) desc.innerText = '关: 随数据自适应';
+    const lastFwS = (ch.fw_state || []).length ? ch.fw_state[ch.fw_state.length - 1] : 2;
+    const lastSimS = (ch.sim_state || []).length ? ch.sim_state[ch.sim_state.length - 1] : 2;
+    const stTag = document.getElementById('current-state-tag');
+    if (stTag) {
+        const info = STATE_MAP[lastFwS] || STATE_MAP[2];
+        const simInfo = STATE_MAP[lastSimS] || STATE_MAP[2];
+        stTag.className = `state-tag ${info.cls}`;
+        stTag.textContent = `固件:${info.text} | 重演:${simInfo.text}`;
     }
 }
 
-export function setShowChartPhotos(enabled) {
-    showChartPhotos = !!enabled;
-    updatePhotoToggleUI();
-    saveConfig();
-    refreshPhotoMarks(myChart, isLiveMode ? liveData : cachedData, currentChannel, showChartPhotos, allPhotos);
-}
-
-export function toggleChartPhotos() {
-    setShowChartPhotos(!showChartPhotos);
-}
-
-export function updatePhotoToggleUI() {
-    const btn = document.getElementById('btn-toggle-photos');
-    const icon = document.getElementById('btn-toggle-photos-icon');
-    const text = document.getElementById('btn-toggle-photos-text');
-    const toggle = document.getElementById('sidebar-photo-toggle');
-    const desc = document.getElementById('sidebar-photo-desc');
-
-    if (showChartPhotos) {
-        if (btn) {
-            btn.classList.add('active');
-            btn.classList.remove('off');
-        }
-        if (icon) icon.innerText = '📷';
-        if (text) text.innerText = '图表照片: 显示';
-        if (toggle) toggle.checked = true;
-        if (desc) desc.innerText = '开: 曲线上标记现场抓拍照片';
-    } else {
-        if (btn) {
-            btn.classList.remove('active');
-            btn.classList.add('off');
-        }
-        if (icon) icon.innerText = '🚫';
-        if (text) text.innerText = '图表照片: 隐藏';
-        if (toggle) toggle.checked = false;
-        if (desc) desc.innerText = '关: 纯曲线无照片干扰';
-    }
-}
-
-// ============================================================
-//  配置记忆管理 (localStorage)
-// ============================================================
-export function saveConfig() {
-    const config = {
-        channel: currentChannel,
-        date: document.getElementById('date-select')?.value,
-        algo: document.getElementById('algo-select')?.value,
-        downsample: document.getElementById('downsample-select')?.value,
-        auto_scroll_x: autoScrollX,
-        y_scale_locked: isYScaleLocked,
-        locked_y_min: lockedYMin,
-        locked_y_max: lockedYMax,
-        show_chart_photos: showChartPhotos,
-        params: {
-            offset: document.getElementById('offset-slider')?.value,
-            ma: document.getElementById('ma-slider')?.value,
-            base: document.getElementById('base-slider')?.value,
-            var_base: document.getElementById('var-base-slider')?.value,
-            var_ma: document.getElementById('var-ma-slider')?.value,
-            var_thresh: document.getElementById('var-thresh-slider')?.value,
-            env_window: document.getElementById('env-window-slider')?.value,
-            env_dry_up: document.getElementById('env-dry-window-up-slider')?.value,
-            env_dry_down: document.getElementById('env-dry-window-down-slider')?.value,
-            env_upper: document.getElementById('env-upper-offset-slider')?.value,
-            env_lower: document.getElementById('env-lower-offset-slider')?.value
-        }
-    };
-    localStorage.setItem('water_logger_config', JSON.stringify(config));
-}
-
-export function loadConfig() {
-    try {
-        updateScrollUI();
-        updateYScaleUI();
-        updatePhotoToggleUI();
-        const saved = localStorage.getItem('water_logger_config');
-        if (!saved) return;
-        const config = JSON.parse(saved);
-
-        if (config.channel) {
-            currentChannel = config.channel;
-            const btns = document.querySelectorAll('.tab-btn');
-            btns.forEach((btn, idx) => {
-                btn.classList.toggle('active', idx === currentChannel - 1);
-            });
-        }
-
-        if (config.date) {
-            const dateSelect = document.getElementById('date-select');
-            if (dateSelect) {
-                for (let i = 0; i < dateSelect.options.length; i++) {
-                    if (dateSelect.options[i].value === config.date) {
-                        dateSelect.value = config.date;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (config.algo) {
-            const algoSelect = document.getElementById('algo-select');
-            if (algoSelect) {
-                algoSelect.value = config.algo;
-                document.querySelectorAll('.param-group').forEach(el => el.style.display = 'none');
-                const targetParamGroup = document.getElementById('param-group-' + config.algo);
-                if (targetParamGroup) targetParamGroup.style.display = 'block';
-            }
-        }
-
-        if (config.downsample && document.getElementById('downsample-select')) {
-            document.getElementById('downsample-select').value = config.downsample;
-        }
-
-        if (config.auto_scroll_x !== undefined) autoScrollX = !!config.auto_scroll_x;
-        if (config.y_scale_locked !== undefined) {
-            isYScaleLocked = !!config.y_scale_locked;
-            lockedYMin = config.locked_y_min !== undefined ? config.locked_y_min : null;
-            lockedYMax = config.locked_y_max !== undefined ? config.locked_y_max : null;
-        }
-        if (config.show_chart_photos !== undefined) showChartPhotos = !!config.show_chart_photos;
-
-        updateScrollUI();
-        updateYScaleUI();
-        updatePhotoToggleUI();
-
-        if (config.params) {
-            const p = config.params;
-            const setSlider = (id, val, type) => {
-                const el = document.getElementById(id);
-                if (val !== undefined && el) {
-                    el.value = val;
-                    updateSliderLabel(type, val);
-                }
-            };
-            setSlider('offset-slider', p.offset, 'offset');
-            setSlider('ma-slider', p.ma, 'ma');
-            setSlider('base-slider', p.base, 'base');
-            setSlider('var-base-slider', p.var_base, 'var-base');
-            setSlider('var-ma-slider', p.var_ma, 'var-ma');
-            setSlider('var-thresh-slider', p.var_thresh, 'var-thresh');
-            setSlider('env-window-slider', p.env_window, 'env-window');
-            setSlider('env-dry-window-up-slider', p.env_dry_up, 'env-dry-window-up');
-            setSlider('env-dry-window-down-slider', p.env_dry_down, 'env-dry-window-down');
-            setSlider('env-upper-offset-slider', p.env_upper, 'env-upper-offset');
-            setSlider('env-lower-offset-slider', p.env_lower, 'env-lower-offset');
-        }
-    } catch (e) {
-        console.error("加载本地配置失败", e);
-    }
-}
-
-// ============================================================
-//  交互事件处理
-// ============================================================
-export function syncDownWindow(val) {
-    const downSlider = document.getElementById('env-dry-window-down-slider');
-    if (downSlider) {
-        downSlider.value = val;
-        updateSliderLabel('env-dry-window-down', val);
-    }
-}
-
-export function updateSliderLabel(type, val) {
-    const num = Number(val);
-    const labelMap = {
-        'offset': ['offset-val', `${num.toLocaleString()}`],
-        'ma': ['ma-val', `${val} 秒`],
-        'base': ['base-val', `${val} 秒`],
-        'var-base': ['var-base-val', `${val} 秒`],
-        'var-ma': ['var-ma-val', `${val} 秒`],
-        'var-thresh': ['var-thresh-val', `${num.toLocaleString()}`],
-        'env-window': ['env-window-val', `${val} 秒`],
-        'env-dry-window-up': ['env-dry-window-up-val', `${val} 秒`],
-        'env-dry-window-down': ['env-dry-window-down-val', `${val} 秒`],
-        'env-upper-offset': ['env-upper-offset-val', `${num.toLocaleString()}`],
-        'env-lower-offset': ['env-lower-offset-val', `${num.toLocaleString()}`]
-    };
-    if (labelMap[type]) {
-        const [id, text] = labelMap[type];
-        const el = document.getElementById(id);
-        if (el) el.innerText = text;
-    }
-}
-
-export function switchChannel(ch) {
-    currentChannel = ch;
-    const btns = document.querySelectorAll('.tab-btn');
-    btns.forEach((btn, idx) => {
-        btn.classList.toggle('active', idx === ch - 1);
-    });
-    saveConfig();
-    if (isYScaleLocked) {
-        const bounds = lockCurrentYBounds(isLiveMode && liveData ? liveData : cachedData, currentChannel);
-        lockedYMin = bounds.min;
-        lockedYMax = bounds.max;
-        updateYScaleUI();
-    }
-    chartRender(myChart, isLiveMode && liveData ? liveData : cachedData, getChartRenderState());
-}
-
-export async function handleSaveStationConfig() {
-    const stInput = document.getElementById('station-name-input');
-    const btn = document.getElementById('btn-save-station');
-    const val = stInput ? stInput.value.trim() : '';
-    if (!val) {
-        alert("站点名称不能为空");
-        return;
-    }
-    if (btn) {
-        btn.disabled = true;
-        btn.innerText = "下发中...";
-    }
-    try {
-        const data = await apiSaveStationConfig(val);
-        if (data.ok) {
-            const stBadge = document.getElementById('current-station-name');
-            if (stBadge) stBadge.innerText = data.station_name;
-            alert(`✅ 站点已更新为 [${data.station_name}]，并已向 water/sensor/start 下发激活指令！`);
-        } else {
-            alert(`❌ 更新失败: ${data.error || '未知错误'}`);
-        }
-    } catch (err) {
-        alert(`❌ 网络请求失败: ${err.message}`);
-    } finally {
-        if (btn) {
-            btn.disabled = false;
-            btn.innerText = "更新激活";
-        }
-    }
-}
-
-export async function triggerCapture() {
-    const btn = document.getElementById('capture-btn');
-    if (btn && btn.disabled) return;
-    if (btn) {
-        btn.disabled = true;
-        btn.textContent = '拍摄中...';
-    }
-
-    try {
-        await requestImmediateCapture();
-        const targetDate = document.getElementById('date-select')?.value || todayLocal();
-        setTimeout(async () => {
-            if (btn) {
-                btn.textContent = '📷 拍摄';
-                btn.disabled = false;
-            }
-            await loadPhotos(targetDate);
-        }, 3000);
-        return;
-    } catch (err) {
-        console.error("拍摄请求异常:", err);
-        if (btn) btn.textContent = '拍摄失败';
-    }
-
-    setTimeout(() => {
-        if (btn) {
-            btn.textContent = '📷 拍摄';
-            btn.disabled = false;
-        }
-    }, 1500);
-}
-
-export async function toggleAutoCapture() {
-    const checkbox = document.getElementById('auto-capture-checkbox');
-    const toggle = document.getElementById('auto-capture-toggle');
-    const enabled = !checkbox.checked;
-
-    try {
-        const data = await setAutoCaptureState(enabled);
-        if (checkbox) checkbox.checked = data.auto_capture;
-        if (toggle) toggle.classList.toggle('active', data.auto_capture);
-        if (data.auto_capture) {
-            const targetDate = document.getElementById('date-select')?.value || todayLocal();
-            setTimeout(() => loadPhotos(targetDate), 3000);
-        }
-    } catch (err) {
-        console.error("切换定时拍摄失败:", err);
-    }
-}
-
-// ============================================================
-//  实时直播与流管理
-// ============================================================
-export function setStatus(state) {
+function setStatus(text, isLive = false) {
+    const t = document.getElementById('status-text');
     const dot = document.getElementById('status-dot');
-    const txt = document.getElementById('status-text');
-    if (!dot || !txt) return;
-    dot.className = 'status-dot';
-    if (state === 'live') {
-        dot.classList.add('live');
-        txt.textContent = '实时接收中';
-    } else if (state === 'connecting') {
-        dot.classList.add('connecting');
-        txt.textContent = '连接中...';
-    } else {
-        txt.textContent = '就绪';
+    if (t) t.textContent = text;
+    if (dot) dot.style.background = isLive ? '#22c55e' : '#38bdf8';
+}
+
+async function fetchData() {
+    const dateSelect = document.getElementById('date-select');
+    const selectedDate = dateSelect?.value || api.todayLocal();
+    const params = getThermalParams();
+    setStatus('计算中...');
+    try {
+        const data = await api.fetchHistoryData({ date: selectedDate, ...params });
+        currentData = data;
+        chart.renderThermalChart(currentData, currentChannel, params);
+        updateMetrics();
+        const photos = await api.fetchPhotos(selectedDate);
+        renderPhotoStrip(photos);
+        setStatus(`已加载 ${data.total_points || 0} 秒`, liveMode);
+    } catch (err) {
+        console.error('加载热脉冲历史数据失败:', err);
+        setStatus('加载失败');
     }
 }
 
-export function toggleLiveMode() {
-    isLiveMode = !isLiveMode;
-    const checkbox = document.getElementById('live-checkbox');
-    const toggle = document.getElementById('live-toggle');
-    if (checkbox) checkbox.checked = isLiveMode;
-    if (toggle) toggle.classList.toggle('active', isLiveMode);
-
-    if (isLiveMode) {
-        startLiveStream();
-    } else {
-        stopLiveStream();
-    }
-}
-
-export function startLiveStream() {
-    stopLiveStream();
-    liveAppendCount = 0;
-    liveData = null;
-
-    setStatus('connecting');
-
-    const params = {
-        algorithm: document.getElementById('algo-select')?.value || 'dynamic',
-        threshold_offset: document.getElementById('offset-slider')?.value || 3200,
-        ma_window: document.getElementById('ma-slider')?.value || 50,
-        baseline_window: document.getElementById('base-slider')?.value || 200,
-        var_baseline_ma: document.getElementById('var-base-slider')?.value || 200,
-        var_variance_ma: document.getElementById('var-ma-slider')?.value || 30,
-        var_threshold: parseInt(document.getElementById('var-thresh-slider')?.value || 500000),
-        env_window: document.getElementById('env-window-slider')?.value || 30,
-        env_dry_window_up: document.getElementById('env-dry-window-up-slider')?.value || 1000,
-        env_dry_window_down: document.getElementById('env-dry-window-down-slider')?.value || 1000,
-        env_upper_offset: parseInt(document.getElementById('env-upper-offset-slider')?.value || 5000),
-        env_lower_offset: parseInt(document.getElementById('env-lower-offset-slider')?.value || 3000),
-        poll_interval: '1.0'
-    };
-
-    eventSource = createEventSourceStream(params);
-
-    eventSource.onmessage = (evt) => {
-        const payload = JSON.parse(evt.data);
-
-        if (payload.type === 'snapshot') {
-            liveData = payload;
-            liveAppendCount = 0;
-            setStatus('live');
-            showLiveBadge(true);
-            document.getElementById('chart-card')?.classList.add('live-border');
-            chartRender(myChart, liveData, getChartRenderState());
-            if (myChart) myChart.hideLoading();
-
-        } else if (payload.type === 'delta') {
-            if (!liveData) return;
-
-            const newCount = payload.timestamps.length;
-            if (newCount === 0) return;
-
-            liveData.timestamps.push(...payload.timestamps);
-            for (const chKey of ['sensor1', 'sensor2', 'sensor3']) {
-                for (const metric of ['raw', 'filtered', 'baseline', 'threshold', 'state']) {
-                    liveData[chKey][metric].push(...payload[chKey][metric]);
-                }
-            }
-
-            liveAppendCount += newCount;
-            updateLiveBadge(liveAppendCount);
-
-            const envParams = {
-                upperOffset: parseFloat(document.getElementById('env-upper-offset-slider')?.value || 5000),
-                lowerOffset: parseFloat(document.getElementById('env-lower-offset-slider')?.value || 3000)
-            };
-            chartAppend(myChart, payload, currentChannel, params.algorithm, envParams, autoScrollX);
-            updateMetrics(liveData[`sensor${currentChannel}`], true);
-        }
-    };
-
-    eventSource.onerror = () => {
-        setStatus('idle');
-        showLiveBadge(false);
-        if (myChart) myChart.hideLoading();
-    };
-
-    loadPhotos(todayLocal());
-    clearInterval(photoPollTimer);
-    photoPollTimer = setInterval(() => loadPhotos(todayLocal()), 10000);
-}
-
-export function stopLiveStream() {
-    if (eventSource) {
-        eventSource.close();
-        eventSource = null;
-    }
-    clearInterval(photoPollTimer);
-    photoPollTimer = null;
-    setStatus('idle');
-    showLiveBadge(false);
-    document.getElementById('chart-card')?.classList.remove('live-border');
-    liveData = null;
-}
-
-function showLiveBadge(show = true) {
-    const badge = document.getElementById('live-badge');
-    if (badge) badge.classList.toggle('visible', show);
-}
-
-function updateLiveBadge(count) {
-    const el = document.getElementById('live-count-text');
-    if (el) el.textContent = `LIVE · +${count} pts`;
-}
-
-// ============================================================
-//  数据拉取与历史渲染
-// ============================================================
-async function loadPhotos(date) {
-    allPhotos = await apiFetchPhotos(date);
-    currentPhotos = allPhotos.slice(-10);
-    currentPhotosTotal = allPhotos.length;
-    renderPhotoStrip();
-    refreshPhotoMarks(myChart, isLiveMode ? liveData : cachedData, currentChannel, showChartPhotos, allPhotos);
-}
-
-function renderPhotoStrip() {
+function renderPhotoStrip(photos) {
     const card = document.getElementById('photo-card');
     const strip = document.getElementById('photo-strip');
+    const count = document.getElementById('photo-count');
     if (!card || !strip) return;
-    if (!currentPhotos.length) {
+    if (!photos || photos.length === 0) {
         card.style.display = 'none';
-        strip.innerHTML = '';
         return;
     }
     card.style.display = 'block';
-    const countEl = document.getElementById('photo-count');
-    if (countEl) {
-        countEl.textContent = currentPhotosTotal > 10
-            ? `最新 10 张 / 共 ${currentPhotosTotal} 张`
-            : `共 ${currentPhotos.length} 张`;
-    }
-    strip.innerHTML = currentPhotos.map(p => `
-        <div class="photo-item" onclick="openPhotoModal('${p.url}', '${p.timestamp}')">
-            <img class="photo-thumb" src="${p.url}" loading="lazy">
-            <div class="photo-time">${p.time}</div>
-        </div>
-    `).join('');
+    if (count) count.textContent = `共 ${photos.length} 张`;
+    strip.innerHTML = photos.map(p => (
+        `<div class="photo-item" onclick="openPhotoModal('${p.url}','${p.timestamp}')">` +
+        `<img src="${p.url}" loading="lazy" alt="${p.filename}">` +
+        `<div class="photo-time">${p.timestamp.slice(11)}</div></div>`
+    )).join('');
 }
 
-export async function fetchData() {
-    saveConfig();
-    
-    if (isLiveMode) {
-        startLiveStream();
-        return;
+function stopLiveStream() {
+    if (liveEventSource) {
+        liveEventSource.close();
+        liveEventSource = null;
     }
-
-    if (myChart) myChart.showLoading();
-
-    try {
-        const date = document.getElementById('date-select')?.value || todayLocal();
-        if (lastLoadedDate && lastLoadedDate !== date) {
-            setManualLeftValue(null);
-            updateScrollUI();
-        }
-        lastLoadedDate = date;
-        const params = {
-            date,
-            algorithm: document.getElementById('algo-select')?.value || 'dynamic',
-            threshold_offset: document.getElementById('offset-slider')?.value || 3200,
-            ma_window: document.getElementById('ma-slider')?.value || 50,
-            baseline_window: document.getElementById('base-slider')?.value || 200,
-            var_baseline_ma: document.getElementById('var-base-slider')?.value || 200,
-            var_variance_ma: document.getElementById('var-ma-slider')?.value || 30,
-            var_threshold: parseInt(document.getElementById('var-thresh-slider')?.value || 500000),
-            env_window: document.getElementById('env-window-slider')?.value || 30,
-            env_dry_window_up: document.getElementById('env-dry-window-up-slider')?.value || 1000,
-            env_dry_window_down: document.getElementById('env-dry-window-down-slider')?.value || 1000,
-            env_upper_offset: parseInt(document.getElementById('env-upper-offset-slider')?.value || 5000),
-            env_lower_offset: parseInt(document.getElementById('env-lower-offset-slider')?.value || 3000),
-            downsample: document.getElementById('downsample-select')?.value || 10
-        };
-
-        cachedData = await fetchHistoryData(params);
-        chartRender(myChart, cachedData, getChartRenderState());
-        await loadPhotos(date);
-    } catch (err) {
-        console.error("加载曲线数据失败:", err);
-    } finally {
-        if (myChart) myChart.hideLoading();
-    }
+    liveMode = false;
+    const badge = document.getElementById('live-badge');
+    if (badge) badge.classList.remove('active');
 }
 
-// ============================================================
-//  启动初始化生命周期
-// ============================================================
-async function initApp() {
-    initModalListeners();
-    myChart = initChartDom('chart', 
-        (params) => showPhotoHover(params, allPhotos),
-        () => hidePhotoHover(),
-        (newLeftVal) => {
-            // 用户手动拖拽 X 轴缩放/平移时：
-            // 若原本处于自动滚屏模式，则自动关闭滚屏，转入用户手动锁定模式
-            if (autoScrollX) {
-                autoScrollX = false;
-                saveConfig();
+function startLiveStream() {
+    stopLiveStream();
+    liveMode = true;
+    liveAddedCount = 0;
+    const params = getThermalParams();
+    liveEventSource = api.createEventSourceStream(params);
+    const badge = document.getElementById('live-badge');
+    if (badge) badge.classList.add('active');
+
+    liveEventSource.addEventListener('data', (ev) => {
+        try {
+            const payload = JSON.parse(ev.data);
+            const pts = payload.points || [];
+            if (!currentData || pts.length === 0) return;
+            for (const pt of pts) {
+                currentData.timestamps.push(pt.timestamp);
+                currentData.bus_v5.push(pt.bus_v5);
+                currentData.active_ch.push(pt.active_ch);
+                currentData.total_points = (currentData.total_points || 0) + 1;
+                for (let i = 1; i <= 3; i++) {
+                    const src = pt[`ch${i}`];
+                    const dst = currentData[`ch${i}`];
+                    if (src && dst) {
+                        dst.temp.push(src.temp);
+                        dst.heat.push(src.heat);
+                        dst.fw_ratio.push(src.fw_ratio);
+                        dst.fw_state.push(src.fw_state);
+                        dst.sim_ratio.push(src.sim_ratio);
+                        dst.sim_state.push(src.sim_state);
+                    }
+                }
             }
-            updateScrollUI();
+            liveAddedCount += pts.length;
+            const txt = document.getElementById('live-count-text');
+            if (txt) txt.textContent = `LIVE · +${liveAddedCount} pts`;
+            chart.renderThermalChart(currentData, currentChannel, getThermalParams());
+            updateMetrics();
+        } catch (e) {
+            console.error('SSE 解析失败:', e);
         }
-    );
+    });
+}
 
-    await fetchDates();
-    const stConfig = await fetchStationConfig();
-    if (stConfig && stConfig.station_name) {
-        const stInput = document.getElementById('station-name-input');
-        const stBadge = document.getElementById('current-station-name');
-        if (stInput) stInput.value = stConfig.station_name;
-        if (stBadge) stBadge.innerText = stConfig.station_name;
+window.switchChannel = (ch) => {
+    currentChannel = ch;
+    document.querySelectorAll('.channel-tabs .tab-btn').forEach((btn, idx) => {
+        btn.classList.toggle('active', idx + 1 === ch);
+    });
+    if (currentData) {
+        chart.renderThermalChart(currentData, currentChannel, getThermalParams());
+        updateMetrics();
     }
+};
 
-    loadConfig();
+window.applyPreset = (key) => {
+    const p = PRESETS[key];
+    if (!p) return;
+    document.getElementById('skip-slider').value = p.cool_skip;
+    document.getElementById('mid-slider').value = p.cool_mid;
+    document.getElementById('end-slider').value = p.cool_end;
+    document.getElementById('rliq-slider').value = p.ratio_liquid;
+    document.getElementById('remp-slider').value = p.ratio_empty;
+    updateParamLabels();
+    fetchData();
+};
+
+window.onThermalParamInput = () => {
+    const presetSel = document.getElementById('preset-select');
+    if (presetSel) presetSel.value = 'custom';
+    updateParamLabels();
+};
+
+window.fetchData = fetchData;
+window.openSettingsModal = modal.openSettingsModal;
+window.closeSettingsModal = modal.closeSettingsModal;
+window.onBackdropClick = modal.onBackdropClick;
+window.switchSettingsTab = modal.switchSettingsTab;
+
+window.openPhotoModal = (url, ts) => {
+    const m = document.getElementById('photo-modal');
+    const img = document.getElementById('photo-modal-img');
+    const t = document.getElementById('photo-modal-time');
+    if (m && img && t) {
+        img.src = url;
+        t.textContent = ts;
+        m.classList.add('open');
+    }
+};
+window.closePhotoModal = () => {
+    const m = document.getElementById('photo-modal');
+    if (m) m.classList.remove('open');
+};
+
+window.saveStationConfig = async () => {
+    const input = document.getElementById('station-name-input');
+    if (!input) return;
+    const res = await api.saveStationConfig(input.value.trim());
+    if (res && res.ok) {
+        const tag = document.getElementById('current-station-name');
+        if (tag) tag.textContent = res.station_name;
+    }
+};
+
+window.triggerCapture = async () => {
+    try {
+        await api.requestImmediateCapture();
+    } catch (e) {
+        console.error('拍照失败:', e);
+    }
+};
+
+window.toggleAutoCapture = async () => {
+    const cb = document.getElementById('auto-capture-checkbox');
+    if (!cb) return;
+    await api.setAutoCaptureState(cb.checked);
+};
+
+window.toggleLiveMode = () => {
+    const cb = document.getElementById('live-checkbox');
+    if (!cb) return;
+    if (cb.checked) startLiveStream();
+    else stopLiveStream();
+};
+
+window.setShowChartPhotos = () => {};
+
+document.addEventListener('DOMContentLoaded', async () => {
+    chart.initChart('chart');
+    updateParamLabels();
+    const cfg = await api.fetchStationConfig();
+    if (cfg && cfg.station_name) {
+        const tag = document.getElementById('current-station-name');
+        const inp = document.getElementById('station-name-input');
+        if (tag) tag.textContent = cfg.station_name;
+        if (inp) inp.value = cfg.station_name;
+    }
+    const ac = await api.loadAutoCaptureState();
+    const acCb = document.getElementById('auto-capture-checkbox');
+    if (acCb) acCb.checked = !!ac.auto_capture;
+    await api.fetchDates();
     await fetchData();
-
-    const autoCap = await loadAutoCaptureState();
-    const autoCapCb = document.getElementById('auto-capture-checkbox');
-    const autoCapToggle = document.getElementById('auto-capture-toggle');
-    if (autoCapCb) autoCapCb.checked = autoCap?.auto_capture;
-    if (autoCapToggle) autoCapToggle.classList.toggle('active', !!autoCap?.auto_capture);
-
-    document.getElementById('algo-select')?.addEventListener('change', function() {
-        const algo = this.value;
-        document.querySelectorAll('.param-group').forEach(el => el.style.display = 'none');
-        const tg = document.getElementById('param-group-' + algo);
-        if (tg) tg.style.display = 'block';
-        fetchData();
-    });
-    
-    window.addEventListener('resize', () => {
-        if (myChart) myChart.resize();
-    });
-}
-
-// 确保在任何就绪状态下均可靠启动，防止 ES Module 异步执行时错过 DOMContentLoaded
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initApp);
-} else {
-    initApp();
-}
-
-// ============================================================
-//  向 window 全局暴露方法，保证 HTML inline 事件 100% 连贯响应
-// ============================================================
-Object.assign(window, {
-    openSettingsModal,
-    closeSettingsModal,
-    onBackdropClick,
-    switchSettingsTab,
-    openPhotoModal,
-    closePhotoModal,
-    switchChannel,
-    triggerCapture,
-    toggleAutoCapture,
-    toggleLiveMode,
-    setAutoScroll,
-    toggleAutoScroll,
-    setYScaleLock,
-    toggleYScaleLock,
-    setShowChartPhotos,
-    toggleChartPhotos,
-    syncDownWindow,
-    updateSliderLabel,
-    saveStationConfig: handleSaveStationConfig,
-    fetchData
 });

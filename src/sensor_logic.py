@@ -1,273 +1,157 @@
+"""
+热脉冲液位传感离线算法重演器 (Thermal Pulse v2)
+1:1 复刻 ESP32 ThermalChannel.cpp 的峰值追踪 + 冷却衰减比状态机：
+  - 不锈钢薄壁管默认: cool_skip=0s,  cool_mid=10s, cool_end=30s, ratio_liquid=0.52, ratio_empty=0.46
+  - 陶瓷厚壁管默认:   cool_skip=10s, cool_mid=30s, cool_end=60s, ratio_liquid=0.75, ratio_empty=0.70
+"""
+
 from datetime import datetime
-from collections import deque
 
-# ==========================================
-#  黑名单数据集合（原始数据层使用，与算法无关）：
-#  数据入库/读取时，命中黑名单的原始值用上一次的有效值覆盖。
-#  成员：
-#    8388607 - 24 位有符号正向饱和钳位值 (0x7FFFFF)
-#   -8388608 - 24 位有符号负向饱和钳位值 (-0x800000)
-#  后续发现新的异常值直接加入集合即可。
-# ==========================================
-BAD_VALUES = {8388607, -8388608}
+STATE_EMPTY = 0
+STATE_LIQUID = 1
+STATE_WAIT = 2
+STATE_FAULT = 3
 
-class SensorAlgorithm:
-    """
-    水位传感器通道核心算法 (Python 版)
-    复刻 C++ 端滑动平均滤波、环境基准线自适应追踪以及双向施密特迟滞触发状态机。
+PEAK_WINDOW_S = 5.0
+MIN_DROP_C = 0.30
 
-    Fix #4: 所有滑动窗口均改为 collections.deque(maxlen=N) + 增量 sum，
-            时间复杂度从 O(N) 降至 O(1)，避免全天百万级运算的性能瓶颈。
-    """
-    def __init__(self, sensor_id: int, threshold_offset: int = 3200, ma_window: int = 50, baseline_window: int = 200):
-        self.sensor_id = sensor_id
-        self.threshold_offset = threshold_offset
-        self.ma_window = ma_window
-        self.baseline_window = baseline_window
-        
+PROBE_PRESETS = {
+    "steel": {
+        "cool_skip": 0,
+        "cool_mid": 10,
+        "cool_end": 30,
+        "ratio_liquid": 0.52,
+        "ratio_empty": 0.46,
+    },
+    "ceramic": {
+        "cool_skip": 10,
+        "cool_mid": 30,
+        "cool_end": 60,
+        "ratio_liquid": 0.75,
+        "ratio_empty": 0.70,
+    },
+}
+
+
+class ThermalReplaySimulator:
+    """单通道离线热脉冲算法重演器"""
+
+    def __init__(
+        self,
+        channel_id: int = 1,
+        cool_skip: float = 0.0,
+        cool_mid: float = 10.0,
+        cool_end: float = 30.0,
+        ratio_liquid: float = 0.52,
+        ratio_empty: float = 0.46,
+    ):
+        self.channel_id = channel_id
+        self.cool_skip = max(0.0, float(cool_skip))
+        self.cool_mid = max(self.cool_skip + 1.0, float(cool_mid))
+        self.cool_end = max(self.cool_mid + 1.0, float(cool_end))
+        self.ratio_liquid = float(ratio_liquid)
+        self.ratio_empty = float(ratio_empty)
         self.reset()
 
     def reset(self):
-        self.raw_value = 0
-        self.filtered_value = 0
-        self.baseline_value = 0
-        self.state = 0  # 0: 无水 (NO_WATER), 1: 有水 (HAS_WATER)
-        
-        # Fix #4: 改用 deque(maxlen) 替代 list，自动淘汰旧元素，无需 pop(0)
-        self.ma_buf   = deque(maxlen=self.ma_window)
-        self.base_buf = deque(maxlen=self.baseline_window)
-        # 增量 sum 缓存，避免每次 O(N) 的 sum()
-        self._ma_sum   = 0
-        self._base_sum = 0
-        
-        # 有水状态的起始时间戳（类型为 datetime，用于看门狗）
-        self.has_water_start_time = None
+        self.phase = "IDLE"  # IDLE, HEATING, FIND_PEAK, WAIT_START, WAIT_MID, WAIT_END
+        self.prev_heating = False
+        self.t0 = None
+        self.t_peak = None
+        self.peak_ts = None
+        self.heat_end_ts = None
+        self.t_cool_start = None
+        self.t_cool_mid = None
+        self.cool_ratio = None
+        self.state = STATE_WAIT
+        self.cycles = []
 
-    def push_filter(self, value: int) -> int:
-        """
-        滑窗平滑滤波器 (Moving Average) — O(1) 实现
-        """
-        if len(self.ma_buf) == self.ma_window:
-            # 窗口已满，减去即将被淘汰的最旧元素
-            self._ma_sum -= self.ma_buf[0]
-        self.ma_buf.append(value)
-        self._ma_sum += value
-        return int(self._ma_sum / len(self.ma_buf))
+    def _finalize(self, t_end: float, ts_str: str):
+        self.phase = "IDLE"
+        if self.t_cool_start is None or self.t_cool_mid is None:
+            return
+        drop_mid = self.t_cool_start - self.t_cool_mid
+        drop_end = self.t_cool_start - t_end
+        if drop_end >= MIN_DROP_C:
+            r = max(0.0, min(1.0, drop_mid / drop_end))
+            self.cool_ratio = round(r, 4)
+            if self.state in (STATE_WAIT, STATE_FAULT):
+                self.state = STATE_LIQUID if r > self.ratio_liquid else STATE_EMPTY
+            elif r > self.ratio_liquid:
+                self.state = STATE_LIQUID
+            elif r < self.ratio_empty:
+                self.state = STATE_EMPTY
 
-    def push_baseline(self, value: int) -> int:
-        """
-        自适应基准线追踪滑窗 (以 Filtered 后的值为输入) — O(1) 实现
-        """
-        if len(self.base_buf) == self.baseline_window:
-            self._base_sum -= self.base_buf[0]
-        self.base_buf.append(value)
-        self._base_sum += value
-        return int(self._base_sum / len(self.base_buf))
+            delta_t = round((self.t_peak - self.t0), 2) if (self.t_peak is not None and self.t0 is not None) else 0.0
+            self.cycles.append({
+                "timestamp": ts_str,
+                "t0": round(self.t0, 2) if self.t0 is not None else None,
+                "t_peak": round(self.t_peak, 2) if self.t_peak is not None else None,
+                "delta_t": delta_t,
+                "drop_mid": round(drop_mid, 2),
+                "drop_end": round(drop_end, 2),
+                "cool_ratio": self.cool_ratio,
+                "state": self.state,
+            })
 
-    def get_threshold(self) -> int:
-        """
-        施密特双向触发迟滞门限计算：
-        - 当前无水时，有水触发门限 = 基准线 + 门限偏移量
-        - 当前有水时，无水恢复门限 = 基准线 - 门限偏移量
-        """
-        if self.state == 0:  # 无水状态
-            return self.baseline_value + self.threshold_offset
-        else:                # 有水状态
-            return self.baseline_value - self.threshold_offset
+    def process_point(self, temp_c: float | None, heating: bool, ts: datetime, ts_str: str = "") -> dict:
+        t_sec = ts.timestamp()
+        if temp_c is None:
+            self.phase = "IDLE"
+            self.prev_heating = False
+            self.state = STATE_FAULT
+            return {"sim_ratio": self.cool_ratio, "sim_state": self.state}
 
-    def process_point(self, value: int, timestamp: datetime) -> dict:
-        """
-        处理时间序列上的单点数据。
-        value: 24 位有符号原生 AD 计数值 (int)
-        timestamp: datetime 对象
-        """
-        self.raw_value = value
-        self.filtered_value = self.push_filter(value)
-        self.baseline_value = self.push_baseline(self.filtered_value)
-
-        # 1. 5小时持续有水看门狗逻辑 (防挂死)
-        if self.state == 1:
-            if self.has_water_start_time is None:
-                self.has_water_start_time = timestamp
-            
-            elapsed_sec = (timestamp - self.has_water_start_time).total_seconds()
-            if elapsed_sec >= 5 * 3600:  # 5 小时
-                # Fix #5: WDT 触发后立即 early return，跳过后续状态机重评估。
-                # 原代码在复位 state=0 后仍继续运行状态机，若信号仍高于阈值，
-                # 状态会在同一帧内立即切回 1，导致 WDT 完全失效。
-                self.state = 0
-                self.has_water_start_time = None
-                threshold = self.get_threshold()
-                return {
-                    "raw": self.raw_value,
-                    "filtered": self.filtered_value,
-                    "baseline": self.baseline_value,
-                    "threshold": threshold,
-                    "state": self.state
-                }
-        else:
-            self.has_water_start_time = None
-
-        # 2. 状态机评估
-        threshold = self.get_threshold()
-        current_state = self.state
-        next_state = current_state
-
-        # Q2=A：支持负偏移（threshold_offset < 0 时信号下降触发有水，对齐 C++ 端行为）
-        if current_state == 0:  # 当前无水
-            if self.threshold_offset >= 0:
-                next_state = 1 if self.filtered_value > threshold else 0
-            else:  # 负偏移：信号低于（更低的）阈值时触发有水
-                next_state = 1 if self.filtered_value < threshold else 0
-        else:                   # 当前有水
-            if self.threshold_offset >= 0:
-                next_state = 0 if self.filtered_value < threshold else 1
-            else:  # 负偏移：信号高于（更高的）阈值时恢复无水
-                next_state = 0 if self.filtered_value > threshold else 1
-
-        # 状态变更与有水计时器维护
-        if next_state != current_state:
-            self.state = next_state
-            if next_state == 1:
-                self.has_water_start_time = timestamp
+        if self.state == STATE_FAULT:
+            if self.cool_ratio is not None:
+                self.state = STATE_LIQUID if self.cool_ratio > self.ratio_liquid else STATE_EMPTY
             else:
-                self.has_water_start_time = None
+                self.state = STATE_WAIT
 
-        return {
-            "raw": self.raw_value,
-            "filtered": self.filtered_value,
-            "baseline": self.baseline_value,
-            "threshold": threshold,
-            "state": self.state
-        }
+        # 检测加热脉冲上升沿 / 下降沿
+        if heating and not self.prev_heating:
+            # 若上一轮冷却窗口接近尾声，先收尾结算
+            if self.phase == "WAIT_END" and self.peak_ts is not None:
+                min_early = max(self.cool_mid, self.cool_end - 5.0)
+                if (t_sec - self.peak_ts) >= min_early:
+                    self._finalize(temp_c, ts_str)
+            self.t0 = temp_c
+            self.t_peak = temp_c
+            self.peak_ts = t_sec
+            self.phase = "HEATING"
+        elif (not heating) and self.prev_heating:
+            self.heat_end_ts = t_sec
+            if self.t_peak is None or temp_c >= self.t_peak:
+                self.t_peak = temp_c
+                self.peak_ts = t_sec
+            self.phase = "FIND_PEAK"
 
-class DiscreteVarianceAlgorithm:
-    """
-    离散方差算法
-    使用大均値窗口计算基准线，计算离散方差后使用小窗口平滑，超过阈値则触发有水状态。
+        self.prev_heating = heating
 
-    Fix #4: base_buf / var_buf 同步改为 deque(maxlen) + 增量 sum。
-    """
-    def __init__(self, sensor_id: int, baseline_ma: int = 200, variance_ma: int = 30, var_threshold: int = 500000):
-        self.sensor_id = sensor_id
-        self.baseline_window = baseline_ma
-        self.variance_window = variance_ma
-        self.var_threshold = var_threshold
-        self.reset()
-
-    def reset(self):
-        self.raw_value = 0
-        self.baseline_value = 0
-        self.variance_smoothed = 0
-        self.state = 0
-        
-        # Fix #4: deque + 增量 sum
-        self.base_buf  = deque(maxlen=self.baseline_window)
-        self.var_buf   = deque(maxlen=self.variance_window)
-        self._base_sum = 0
-        self._var_sum  = 0
-
-    def process_point(self, value: int, timestamp: datetime) -> dict:
-        self.raw_value = value
-
-        # 1. 基础基线 (Baseline) — O(1)
-        if len(self.base_buf) == self.baseline_window:
-            self._base_sum -= self.base_buf[0]
-        self.base_buf.append(value)
-        self._base_sum += value
-        self.baseline_value = int(self._base_sum / len(self.base_buf))
-        
-        # 2. 计算平方差 (Variance)
-        diff = value - self.baseline_value
-        squared_diff = diff * diff
-        
-        # 3. 方差平滑 (Smoothed Variance) — O(1)
-        # 这里为了在副Y轴上展示不至于数値过大（原数据可能差値100，平方就是10000）
-        # 我们可以直接输出平滑后的平方差。为了和原有结构一致，我们放在 variance_smoothed 里。
-        # 取方差的平滑値。为了方便调参，可能需要除以一个系数或者就保留原样，用户可以直接设置较大阈値。
-        if len(self.var_buf) == self.variance_window:
-            self._var_sum -= self.var_buf[0]
-        self.var_buf.append(squared_diff)
-        self._var_sum += squared_diff
-        self.variance_smoothed = int(self._var_sum / len(self.var_buf))
-        
-        # 4. 判定状态
-        if self.variance_smoothed > self.var_threshold:
-            self.state = 1
-        else:
-            self.state = 0
-            
-        return {
-            "raw": self.raw_value,
-            "filtered": self.variance_smoothed,  # 借用 filtered 字段传给前端以统一数据格式
-            "baseline": self.baseline_value,
-            "threshold": self.var_threshold,
-            "state": self.state
-        }
-
-class EnvelopeRangeAlgorithm:
-    """
-    包络范围算法
-    在包络窗口内计算最大値和最小値，如果差値超过阈値则判定为有水。
-
-    Fix #4: buf 改为 deque(maxlen)，自动管理窗口，无需 pop(0)。
-    Fix #6: dry_baseline 初始标志从 0.0 改为 None，消除“diff”恰好为 0 时
-            初始化不触发的歧义。
-    """
-    def __init__(self, sensor_id: int, env_window: int = 30, dry_baseline_window_up: int = 1000, dry_baseline_window_down: int = 1000, upper_offset: int = 5000, lower_offset: int = 3000):
-        self.sensor_id = sensor_id
-        self.env_window = env_window
-        self.dry_baseline_window_up = dry_baseline_window_up
-        self.dry_baseline_window_down = dry_baseline_window_down
-        self.upper_offset = upper_offset
-        self.lower_offset = lower_offset
-        self.reset()
-
-    def reset(self):
-        self.raw_value = 0
-        self.env_upper = 0
-        self.env_lower = 0
-        # Fix #6: 使用 None 作为“未初始化”标志，语义明确，避免 diff==0 时的歧义
-        self.dry_baseline = None
-        self.state = 0
-        # Fix #4: deque(maxlen) 自动管理窗口，无需手动 pop(0)
-        self.buf = deque(maxlen=self.env_window)
-
-    def process_point(self, value: int, timestamp: datetime) -> dict:
-        self.raw_value = value
-
-        self.buf.append(value)
-            
-        self.env_upper = max(self.buf)
-        self.env_lower = min(self.buf)
-        
-        diff = self.env_upper - self.env_lower
-        
-        # 1. 无水基准线追踪 (仅在无水时更新，使用一阶低通滤波/EMA)
-        if self.state == 0:
-            if self.dry_baseline is None:
-                # Fix #6: 用 None 判断初始化，而非 0.0
-                self.dry_baseline = float(diff)
-            else:
-                if diff > self.dry_baseline:
-                    alpha = 2.0 / (self.dry_baseline_window_up + 1.0)
+        if self.phase == "HEATING":
+            if self.t_peak is None or temp_c >= self.t_peak:
+                self.t_peak = temp_c
+                self.peak_ts = t_sec
+        elif self.phase == "FIND_PEAK":
+            if self.t_peak is None or temp_c >= self.t_peak:
+                self.t_peak = temp_c
+                self.peak_ts = t_sec
+            if self.heat_end_ts is not None and (t_sec - self.heat_end_ts) >= PEAK_WINDOW_S:
+                if self.cool_skip <= 0:
+                    self.t_cool_start = self.t_peak
+                    self.phase = "WAIT_MID"
                 else:
-                    alpha = 2.0 / (self.dry_baseline_window_down + 1.0)
-                self.dry_baseline = alpha * diff + (1.0 - alpha) * self.dry_baseline
-                
-        # 2. 双施密特滞回触发判定（使用局部变量 dry 安全访问，防止 dry_baseline 仍为 None 时运算出错）
-        dry = self.dry_baseline if self.dry_baseline is not None else 0.0
-        if self.state == 0:
-            if diff > dry + self.upper_offset:
-                self.state = 1
-        else:  # state == 1
-            if diff < dry + self.lower_offset:
-                self.state = 0
+                    self.phase = "WAIT_START"
+        elif self.phase == "WAIT_START":
+            if self.peak_ts is not None and (t_sec - self.peak_ts) >= self.cool_skip:
+                self.t_cool_start = temp_c
+                self.phase = "WAIT_MID"
+        elif self.phase == "WAIT_MID":
+            if self.peak_ts is not None and (t_sec - self.peak_ts) >= self.cool_mid:
+                self.t_cool_mid = temp_c
+                self.phase = "WAIT_END"
+        elif self.phase == "WAIT_END":
+            if self.peak_ts is not None and (t_sec - self.peak_ts) >= self.cool_end:
+                self._finalize(temp_c, ts_str)
 
-        return {
-            "raw": self.raw_value,
-            "filtered": self.env_upper,    # 借用 filtered 字段传给前端当上线
-            "baseline": self.env_lower,    # 借用 baseline 字段传给前端当下线
-            "threshold": int(dry),         # 用 threshold 传回 dry_baseline 供图表绘制
-            "state": self.state
-        }
+        return {"sim_ratio": self.cool_ratio, "sim_state": self.state}
