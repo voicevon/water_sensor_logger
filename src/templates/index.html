@@ -48,8 +48,14 @@
             </div>
 
             <div class="control-group">
-                <div class="section-title">离线热脉冲算法实验室</div>
-                <label for="preset-select">探头封装预设</label>
+                <div class="section-title" style="display:flex; justify-content:space-between; align-items:center;">
+                    <span>离线热脉冲算法实验室</span>
+                    <span id="active-channel-badge" style="font-size:0.75rem; color:var(--accent-cyan); font-weight:600;">CH1 碳源</span>
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <label for="preset-select">探头封装预设</label>
+                    <button type="button" id="btn-reset-ch-params" onclick="resetCurrentChannelParams()" style="background:rgba(255,255,255,0.06); border:1px solid var(--card-border); color:var(--text-muted); border-radius:6px; padding:2px 8px; font-size:0.72rem; cursor:pointer;" title="清除当前通道自定义参数，按探头类型恢复默认预设">恢复探头默认</button>
+                </div>
                 <select id="preset-select" onchange="applyPreset(this.value)">
                     <option value="steel">0.5mm 不锈钢 (0→10/30s, 52%/46%)</option>
                     <option value="ceramic">2.0mm 陶瓷管 (10→30/60s, 75%/70%)</option>
@@ -60,23 +66,23 @@
             <div class="control-group" style="gap: 12px;">
                 <div class="slider-container">
                     <label>冷却跳过窗口 (cool_skip) <span class="slider-val" id="skip-val">0 秒</span></label>
-                    <input type="range" id="skip-slider" min="0" max="20" step="1" value="0" oninput="onThermalParamInput()" onchange="fetchData()">
+                    <input type="range" id="skip-slider" min="0" max="20" step="1" value="0" oninput="onThermalParamInput()" onchange="onThermalParamChange()">
                 </div>
                 <div class="slider-container">
                     <label>中点采样时刻 (cool_mid) <span class="slider-val" id="mid-val">10 秒</span></label>
-                    <input type="range" id="mid-slider" min="5" max="45" step="1" value="10" oninput="onThermalParamInput()" onchange="fetchData()">
+                    <input type="range" id="mid-slider" min="5" max="45" step="1" value="10" oninput="onThermalParamInput()" onchange="onThermalParamChange()">
                 </div>
                 <div class="slider-container">
                     <label>终点采样时刻 (cool_end) <span class="slider-val" id="end-val">30 秒</span></label>
-                    <input type="range" id="end-slider" min="15" max="90" step="5" value="30" oninput="onThermalParamInput()" onchange="fetchData()">
+                    <input type="range" id="end-slider" min="15" max="90" step="5" value="30" oninput="onThermalParamInput()" onchange="onThermalParamChange()">
                 </div>
                 <div class="slider-container">
                     <label>有液阈值 (ratio_liquid) <span class="slider-val" id="rliq-val">52%</span></label>
-                    <input type="range" id="rliq-slider" min="25" max="90" step="1" value="52" oninput="onThermalParamInput()" onchange="fetchData()">
+                    <input type="range" id="rliq-slider" min="25" max="90" step="1" value="52" oninput="onThermalParamInput()" onchange="onThermalParamChange()">
                 </div>
                 <div class="slider-container">
                     <label>空管阈值 (ratio_empty) <span class="slider-val" id="remp-val">46%</span></label>
-                    <input type="range" id="remp-slider" min="20" max="85" step="1" value="46" oninput="onThermalParamInput()" onchange="fetchData()">
+                    <input type="range" id="remp-slider" min="20" max="85" step="1" value="46" oninput="onThermalParamInput()" onchange="onThermalParamChange()">
                 </div>
             </div>
 
@@ -98,7 +104,7 @@
             <div class="chart-card" id="chart-card">
                 <div class="chart-top-bar">
                     <div class="chart-top-left">
-                        <span class="chart-card-title">📈 热脉冲三联图（温度+加热区间 / 衰减比+状态 / 5V母线）</span>
+                        <span class="chart-card-title">📈 热脉冲双联图（实时温度+加热区间 / 衰减比+状态）</span>
                     </div>
                     <div class="chart-top-actions">
                         <div class="live-badge" id="live-badge">
@@ -256,6 +262,6 @@
         </div>
     </div>
 
-    <script type="module" src="/static/js/app.js?v=20261128_v2"></script>
+    <script type="module" src="/static/js/app.js?v=20261130_v6"></script>
 </body>
 </html>

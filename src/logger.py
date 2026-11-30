@@ -2,6 +2,7 @@ import os
 import time
 import json
 import csv
+import uuid
 import base64
 from datetime import datetime
 import paho.mqtt.client as mqtt
@@ -9,12 +10,65 @@ import paho.mqtt.client as mqtt
 # ==========================================
 #  MQTT 采集与持久化配置 (Thermal Pulse v2)
 # ==========================================
-MQTT_BROKER    = "voicevon.vicp.io"
-MQTT_PORT      = 1883
-MQTT_USERNAME  = "von"
-MQTT_PASSWORD  = "von123456"
-MQTT_CLIENT_ID = "water_logger_daemon_pc"
-MQTT_TOPIC     = "water/sensor/status"
+MQTT_BROKER           = "voicevon.vicp.io"
+MQTT_PORT             = 1883
+MQTT_USERNAME         = "von"
+MQTT_PASSWORD         = "von123456"
+MQTT_CLIENT_ID_PREFIX = "water_logger"
+MQTT_TOPIC            = "water/sensor/status"
+
+
+def generate_client_id(prefix: str = MQTT_CLIENT_ID_PREFIX) -> str:
+    """生成唯一的 MQTT Client ID（附带 8 位随机 hex，避免多实例冲突互踢）"""
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+MQTT_CLIENT_ID = generate_client_id()
+_last_connect_ts = 0.0
+
+DISCONNECT_HINTS = {
+    0: "正常断开",
+    4: "服务端主动断开（含遗嘱）",
+    7: "底层连接意外中断（常见原因：网络抖动、Keepalive 超时或 Broker 强制关闭连接）",
+    128: "未指明错误（MQTT 3.1.1 下常见原因：同 Client ID 冲突被 Broker 踢下线、网络中断或 Keepalive 超时）",
+    132: "协议版本不支持",
+    133: "Client ID 无效或被拒绝",
+    134: "用户名或密码错误",
+    135: "未授权（ACL/鉴权拒绝）",
+    141: "Keepalive 心跳超时",
+    142: "会话被其他同 Client ID 客户端接管（Session taken over）",
+}
+
+
+def format_disconnect_detail(reason_code, disconnect_flags=None, properties=None, client_id: str = "", connected_sec: float | None = None) -> str:
+    """格式化详细的 MQTT 断线诊断信息，便于排查根因"""
+    rc_val = getattr(reason_code, "value", reason_code)
+    rc_name = str(reason_code)
+    parts = [f"reason={rc_name}(code={rc_val})"]
+
+    if client_id:
+        parts.append(f"client_id={client_id}")
+
+    if disconnect_flags is not None:
+        from_server = getattr(disconnect_flags, "is_disconnect_packet_from_server", None)
+        if from_server is not None:
+            parts.append(f"server_packet={from_server}")
+
+    if properties is not None:
+        reason_str = getattr(properties, "ReasonString", None)
+        if reason_str:
+            parts.append(f"server_msg={reason_str}")
+
+    if connected_sec is not None:
+        parts.append(f"uptime={connected_sec:.1f}s")
+
+    hint = DISCONNECT_HINTS.get(rc_val)
+    if connected_sec is not None and connected_sec < 5.0 and rc_val in (7, 128, 142):
+        hint = "连接建立后极短时间内被断开，高度疑似 Client ID 冲突互踢、Broker 策略限制或服务端主动关闭"
+    if hint:
+        parts.append(f"hint={hint}")
+
+    return " | ".join(parts)
 
 ROOT_DIR    = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR    = os.path.join(ROOT_DIR, "data")
@@ -49,12 +103,16 @@ os.makedirs(PHOTOS_DIR, exist_ok=True)
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
+    global _last_connect_ts
+    cid = getattr(client, "_client_id", b"")
+    cid_str = cid.decode("utf-8", errors="replace") if isinstance(cid, (bytes, bytearray)) else str(cid)
     if reason_code == 0:
+        _last_connect_ts = time.monotonic()
         cfg = load_config()
         station = cfg.get("station_name", "dongzhan")
         interval = int(cfg.get("sample_interval", 1))
 
-        print("[MQTT] 成功连接至 MQTT Broker!")
+        print(f"[MQTT] 成功连接至 MQTT Broker! (client_id={cid_str})")
         client.subscribe(MQTT_TOPIC)
         client.subscribe(f"water/photo/status/{station}")
         client.subscribe("water/photo/status/+")
@@ -63,16 +121,38 @@ def on_connect(client, userdata, flags, reason_code, properties):
         client.publish("water/sensor/start", trigger_payload, qos=2)
         print(f"[MQTT] 已发送启动指令至 water/sensor/start: {trigger_payload}")
     else:
-        print(f"[MQTT] 连接失败，错误码: {reason_code}")
+        rc_val = getattr(reason_code, "value", reason_code)
+        hint = DISCONNECT_HINTS.get(rc_val, "请检查 Broker 地址、账号密码或权限配置")
+        print(f"[MQTT] 连接失败: reason={reason_code}(code={rc_val}) | client_id={cid_str} | hint={hint}")
 
 
 def on_disconnect(client, userdata, *args, **kwargs):
+    disconnect_flags = args[0] if len(args) >= 2 else kwargs.get("disconnect_flags")
     reason_code = args[1] if len(args) >= 2 else (args[0] if len(args) >= 1 else kwargs.get("reason_code"))
+    properties = args[2] if len(args) >= 3 else kwargs.get("properties")
     rc_val = getattr(reason_code, "value", reason_code)
+
+    cid = getattr(client, "_client_id", b"")
+    cid_str = cid.decode("utf-8", errors="replace") if isinstance(cid, (bytes, bytearray)) else str(cid)
+    connected_sec = (time.monotonic() - _last_connect_ts) if _last_connect_ts > 0 else None
+
     if rc_val == 0 or str(reason_code) == "Success":
-        print("[MQTT] 连接已正常关闭。")
+        print(f"[MQTT] 连接已正常关闭。(client_id={cid_str})")
     else:
-        print(f"[MQTT] 连接断开 ({reason_code})，准备自动重连...")
+        detail = format_disconnect_detail(
+            reason_code=reason_code,
+            disconnect_flags=disconnect_flags,
+            properties=properties,
+            client_id=cid_str,
+            connected_sec=connected_sec,
+        )
+        print(f"[MQTT] 连接断开 [{detail}]，准备自动重连...")
+
+
+def on_log(client, userdata, level, buf):
+    if level in (mqtt.MQTT_LOG_WARNING, mqtt.MQTT_LOG_ERR):
+        lvl_name = "ERR" if level == mqtt.MQTT_LOG_ERR else "WARN"
+        print(f"[MQTT-{lvl_name}] {buf}")
 
 
 def _detect_image_ext(payload: bytes):
@@ -217,22 +297,25 @@ def on_message(client, userdata, msg):
 
 
 def main():
+    client_id = generate_client_id()
     print("==================================================")
     print("  Water Thermal Logger 采集服务已启动 (Thermal v2)")
+    print(f"  Client ID: {client_id}")
     print(f"  站点名称: {STATION_NAME} | 采样间隔: {SAMPLE_INTERVAL}s")
     print(f"  数据目录: {DATA_DIR}")
     print("==================================================")
 
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=MQTT_CLIENT_ID)
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
     client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
     client.on_message = on_message
+    client.on_log = on_log
     client.reconnect_delay_set(min_delay=1, max_delay=30)
 
     while True:
         try:
-            print(f"[MQTT] 正在连接至 {MQTT_BROKER}:{MQTT_PORT} ...")
+            print(f"[MQTT] 正在连接至 {MQTT_BROKER}:{MQTT_PORT} (client_id={client_id}) ...")
             client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
             client.loop_forever()
         except KeyboardInterrupt:
@@ -240,7 +323,7 @@ def main():
             client.disconnect()
             break
         except Exception as e:
-            print(f"[ERROR] 连接异常: {e}，5 秒后重试...")
+            print(f"[ERROR] 连接异常 ({type(e).__name__}): {e}，5 秒后重试...")
             time.sleep(5)
 
 

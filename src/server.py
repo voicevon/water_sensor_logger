@@ -42,6 +42,7 @@ _app_config = {
     "sample_interval": 1,
     "auto_capture": False,
     "last_capture_ts": "",
+    "channel_params": {},
 }
 _auto_capture_task = None
 
@@ -200,18 +201,92 @@ def _parse_thermal_row(row: list):
     }
 
 
-def _create_simulators(cool_skip, cool_mid, cool_end, ratio_liquid, ratio_empty):
-    return [
-        ThermalReplaySimulator(
-            channel_id=i + 1,
-            cool_skip=cool_skip,
-            cool_mid=cool_mid,
-            cool_end=cool_end,
-            ratio_liquid=ratio_liquid,
-            ratio_empty=ratio_empty,
+def _probe_preset_name(probe_id: int) -> str:
+    return "ceramic" if int(probe_id) == 1 else "steel"
+
+
+def _normalize_channel_param(raw: dict | None, fallback: dict) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    cool_skip = max(0.0, float(src.get("cool_skip", fallback["cool_skip"])))
+    cool_mid = max(cool_skip + 1.0, float(src.get("cool_mid", fallback["cool_mid"])))
+    cool_end = max(cool_mid + 1.0, float(src.get("cool_end", fallback["cool_end"])))
+    ratio_liquid = max(0.05, min(0.99, float(src.get("ratio_liquid", fallback["ratio_liquid"]))))
+    ratio_empty = max(0.01, min(ratio_liquid, float(src.get("ratio_empty", fallback["ratio_empty"]))))
+    return {
+        "cool_skip": round(cool_skip, 2),
+        "cool_mid": round(cool_mid, 2),
+        "cool_end": round(cool_end, 2),
+        "ratio_liquid": round(ratio_liquid, 4),
+        "ratio_empty": round(ratio_empty, 4),
+    }
+
+
+def _detect_csv_probes(csv_path: str) -> list[int]:
+    probes = [0, 0, 0]
+    if not csv_path or not os.path.exists(csv_path):
+        return probes
+    try:
+        with open(csv_path, "r", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for raw_row in reader:
+                parsed = _parse_thermal_row(raw_row)
+                if parsed:
+                    return [parsed["channels"][i]["probe"] for i in range(3)]
+    except Exception:
+        pass
+    return probes
+
+
+def _resolve_channel_params(
+    ch_params_json: str | None = None,
+    legacy_global: dict | None = None,
+    csv_probes: list[int] | None = None,
+) -> dict:
+    probes = csv_probes if (csv_probes and len(csv_probes) >= 3) else [0, 0, 0]
+    saved_map = _app_config.get("channel_params")
+    if not isinstance(saved_map, dict):
+        saved_map = {}
+
+    explicit_map = {}
+    if ch_params_json:
+        try:
+            parsed = json.loads(ch_params_json)
+            if isinstance(parsed, dict):
+                explicit_map = parsed
+        except Exception:
+            explicit_map = {}
+
+    resolved = {}
+    for i in range(3):
+        ch_key = f"ch{i + 1}"
+        preset_fallback = PROBE_PRESETS[_probe_preset_name(probes[i])]
+        if ch_key in explicit_map and isinstance(explicit_map[ch_key], dict):
+            resolved[ch_key] = _normalize_channel_param(explicit_map[ch_key], preset_fallback)
+        elif legacy_global is not None:
+            resolved[ch_key] = _normalize_channel_param(legacy_global, preset_fallback)
+        elif ch_key in saved_map and isinstance(saved_map[ch_key], dict):
+            resolved[ch_key] = _normalize_channel_param(saved_map[ch_key], preset_fallback)
+        else:
+            resolved[ch_key] = _normalize_channel_param(None, preset_fallback)
+    return resolved
+
+
+def _create_simulators_from_map(ch_params: dict):
+    sims = []
+    for i in range(3):
+        p = ch_params[f"ch{i + 1}"]
+        sims.append(
+            ThermalReplaySimulator(
+                channel_id=i + 1,
+                cool_skip=p["cool_skip"],
+                cool_mid=p["cool_mid"],
+                cool_end=p["cool_end"],
+                ratio_liquid=p["ratio_liquid"],
+                ratio_empty=p["ratio_empty"],
+            )
         )
-        for i in range(3)
-    ]
+    return sims
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -222,6 +297,57 @@ async def read_index(request: Request):
 @app.get("/api/presets")
 async def get_presets():
     return PROBE_PRESETS
+
+
+@app.get("/api/channel_params")
+async def get_channel_params():
+    saved_map = _app_config.get("channel_params")
+    if not isinstance(saved_map, dict):
+        saved_map = {}
+    return {
+        "channel_params": saved_map,
+        "presets": PROBE_PRESETS,
+    }
+
+
+@app.post("/api/channel_params")
+async def save_channel_params(request: Request):
+    body = await request.json()
+    saved_map = _app_config.get("channel_params")
+    if not isinstance(saved_map, dict):
+        saved_map = {}
+
+    if "channel" in body and isinstance(body.get("params"), dict):
+        ch_num = int(body["channel"])
+        if ch_num not in (1, 2, 3):
+            return {"ok": False, "error": "通道号必须为 1、2 或 3"}
+        ch_key = f"ch{ch_num}"
+        saved_map[ch_key] = _normalize_channel_param(body["params"], PROBE_PRESETS["steel"])
+    elif isinstance(body.get("channel_params"), dict):
+        for ch_key in ("ch1", "ch2", "ch3"):
+            if isinstance(body["channel_params"].get(ch_key), dict):
+                saved_map[ch_key] = _normalize_channel_param(body["channel_params"][ch_key], PROBE_PRESETS["steel"])
+    else:
+        return {"ok": False, "error": "缺少有效的通道参数"}
+
+    _app_config["channel_params"] = saved_map
+    _save_config()
+    return {"ok": True, "channel_params": saved_map}
+
+
+@app.post("/api/channel_params/reset")
+async def reset_channel_params(request: Request):
+    body = await request.json()
+    ch_num = int(body.get("channel", 0))
+    if ch_num not in (1, 2, 3):
+        return {"ok": False, "error": "通道号必须为 1、2 或 3"}
+    saved_map = _app_config.get("channel_params")
+    if not isinstance(saved_map, dict):
+        saved_map = {}
+    saved_map.pop(f"ch{ch_num}", None)
+    _app_config["channel_params"] = saved_map
+    _save_config()
+    return {"ok": True, "channel": ch_num, "channel_params": saved_map}
 
 
 @app.get("/api/available_dates")
@@ -325,34 +451,58 @@ async def update_station_config(request: Request):
 @app.get("/api/history")
 async def get_history(
     date: str = Query(..., description="YYYY-MM-DD"),
-    cool_skip: float = Query(0.0),
-    cool_mid: float = Query(10.0),
-    cool_end: float = Query(30.0),
-    ratio_liquid: float = Query(0.52),
-    ratio_empty: float = Query(0.46),
+    ch_params: str | None = Query(None, description="JSON encoded per-channel params"),
+    cool_skip: float | None = Query(None),
+    cool_mid: float | None = Query(None),
+    cool_end: float | None = Query(None),
+    ratio_liquid: float | None = Query(None),
+    ratio_empty: float | None = Query(None),
     downsample: int = Query(1, ge=1, le=60),
 ):
     csv_path = os.path.join(DATA_DIR, f"thermal_{date.replace('-', '')}.csv")
+    csv_probes = _detect_csv_probes(csv_path)
+    has_legacy = any(v is not None for v in (cool_skip, cool_mid, cool_end, ratio_liquid, ratio_empty))
+    legacy_global = None
+    if has_legacy:
+        legacy_global = {
+            "cool_skip": 0.0 if cool_skip is None else cool_skip,
+            "cool_mid": 10.0 if cool_mid is None else cool_mid,
+            "cool_end": 30.0 if cool_end is None else cool_end,
+            "ratio_liquid": 0.52 if ratio_liquid is None else ratio_liquid,
+            "ratio_empty": 0.46 if ratio_empty is None else ratio_empty,
+        }
+    resolved_params = _resolve_channel_params(ch_params, legacy_global, csv_probes)
+
     empty_resp = {
         "date": date,
         "total_points": 0,
         "timestamps": [],
         "bus_v5": [],
         "active_ch": [],
-        "ch1": {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": 0, "cycles": []},
-        "ch2": {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": 0, "cycles": []},
-        "ch3": {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": 0, "cycles": []},
+        "ch1": {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": csv_probes[0], "params": resolved_params["ch1"], "cycles": []},
+        "ch2": {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": csv_probes[1], "params": resolved_params["ch2"], "cycles": []},
+        "ch3": {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": csv_probes[2], "params": resolved_params["ch3"], "cycles": []},
     }
     if not os.path.exists(csv_path):
         return empty_resp
 
-    sims = _create_simulators(cool_skip, cool_mid, cool_end, ratio_liquid, ratio_empty)
+    sims = _create_simulators_from_map(resolved_params)
     timestamps = []
     bus_v5_list = []
     active_ch_list = []
     ch_out = [
-        {"temp": [], "heat": [], "fw_ratio": [], "fw_state": [], "sim_ratio": [], "sim_state": [], "probe": 0, "cycles": []}
-        for _ in range(3)
+        {
+            "temp": [],
+            "heat": [],
+            "fw_ratio": [],
+            "fw_state": [],
+            "sim_ratio": [],
+            "sim_state": [],
+            "probe": csv_probes[i],
+            "params": resolved_params[f"ch{i + 1}"],
+            "cycles": [],
+        }
+        for i in range(3)
     ]
 
     total_rows = 0
@@ -402,13 +552,27 @@ async def get_history(
 @app.get("/api/stream")
 async def stream_realtime(
     request: Request,
-    cool_skip: float = Query(0.0),
-    cool_mid: float = Query(10.0),
-    cool_end: float = Query(30.0),
-    ratio_liquid: float = Query(0.52),
-    ratio_empty: float = Query(0.46),
+    ch_params: str | None = Query(None, description="JSON encoded per-channel params"),
+    cool_skip: float | None = Query(None),
+    cool_mid: float | None = Query(None),
+    cool_end: float | None = Query(None),
+    ratio_liquid: float | None = Query(None),
+    ratio_empty: float | None = Query(None),
 ):
-    sims = _create_simulators(cool_skip, cool_mid, cool_end, ratio_liquid, ratio_empty)
+    today_csv = os.path.join(DATA_DIR, f"thermal_{datetime.now().strftime('%Y%m%d')}.csv")
+    csv_probes = _detect_csv_probes(today_csv)
+    has_legacy = any(v is not None for v in (cool_skip, cool_mid, cool_end, ratio_liquid, ratio_empty))
+    legacy_global = None
+    if has_legacy:
+        legacy_global = {
+            "cool_skip": 0.0 if cool_skip is None else cool_skip,
+            "cool_mid": 10.0 if cool_mid is None else cool_mid,
+            "cool_end": 30.0 if cool_end is None else cool_end,
+            "ratio_liquid": 0.52 if ratio_liquid is None else ratio_liquid,
+            "ratio_empty": 0.46 if ratio_empty is None else ratio_empty,
+        }
+    resolved_params = _resolve_channel_params(ch_params, legacy_global, csv_probes)
+    sims = _create_simulators_from_map(resolved_params)
 
     async def event_generator():
         current_date = datetime.now().strftime("%Y%m%d")

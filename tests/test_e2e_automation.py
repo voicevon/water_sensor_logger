@@ -13,10 +13,10 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
 sys.path.insert(0, os.path.join(ROOT_DIR, "src"))
 
-from logger import CSV_HEADERS, format_thermal_csv_row
+from logger import CSV_HEADERS, format_thermal_csv_row, generate_client_id, format_disconnect_detail
 from sensor_logic import ThermalReplaySimulator, STATE_EMPTY, STATE_LIQUID
 
-PORT = 8000
+PORT = int(os.environ.get("TEST_PORT", "8000"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 
 if sys.platform == "win32":
@@ -34,8 +34,28 @@ def is_port_in_use(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def pick_free_port(preferred=8000):
+    if not is_port_in_use(preferred):
+        return preferred
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def http_get(path, timeout=5):
     req = urllib.request.Request(f"{BASE_URL}{path}", headers={"User-Agent": "ThermalAutoTester/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def http_post_json(path, payload: dict, timeout=5):
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{BASE_URL}{path}",
+        data=body,
+        method="POST",
+        headers={"User-Agent": "ThermalAutoTester/2.0", "Content-Type": "application/json"},
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, resp.read()
 
@@ -113,6 +133,28 @@ def run_all_tests():
     row = format_thermal_csv_row(sample_mqtt, datetime(2026, 11, 28, 12, 0, 0))
     assert_test("测试 1.1: MQTT v2 -> 21列 CSV 格式化", row is not None and len(row) == 21 and row[3] == "25.12" and row[15] == "")
 
+    cid1, cid2 = generate_client_id(), generate_client_id()
+    assert_test(
+        "测试 1.1b: MQTT Client ID 随机唯一且长度合规",
+        cid1 != cid2 and cid1.startswith("water_logger_") and len(cid1) <= 23,
+        f"{cid1} vs {cid2}",
+    )
+
+    class _DummyRC:
+        value = 128
+        def __str__(self):
+            return "Unspecified error"
+
+    class _DummyFlags:
+        is_disconnect_packet_from_server = False
+
+    detail_str = format_disconnect_detail(_DummyRC(), _DummyFlags(), None, cid1, connected_sec=1.2)
+    assert_test(
+        "测试 1.1c: MQTT 断线诊断详情包含错误码/ID/时长/排查提示",
+        "code=128" in detail_str and cid1 in detail_str and "uptime=1.2s" in detail_str and "Client ID 冲突" in detail_str,
+        detail_str,
+    )
+
     # 生成临时测试 CSV
     test_date_compact = "20990101"
     test_date_iso = "2099-01-01"
@@ -132,24 +174,33 @@ def run_all_tests():
     assert_test("测试 1.2: ThermalReplaySimulator 空管判定", sim_empty.state == STATE_EMPTY, f"ratio={sim_empty.cool_ratio}")
     assert_test("测试 1.3: ThermalReplaySimulator 有液判定", sim_liquid.state == STATE_LIQUID, f"ratio={sim_liquid.cool_ratio}")
 
-    # 2. 启动临时 Web 服务
-    server_process = None
-    if not is_port_in_use(PORT):
-        server_process = subprocess.Popen(
-            [sys.executable, os.path.join(ROOT_DIR, "src", "server.py")],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        for _ in range(25):
-            if is_port_in_use(PORT):
-                break
-            time.sleep(0.2)
+    # 2. 启动临时 Web 服务（始终加载最新源码，若 8000 被占用则使用临时空闲端口）
+    global PORT, BASE_URL
+    PORT = pick_free_port(PORT)
+    BASE_URL = f"http://127.0.0.1:{PORT}"
+    server_process = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", str(PORT)],
+        cwd=os.path.join(ROOT_DIR, "src"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    for _ in range(30):
+        if is_port_in_use(PORT):
+            break
+        time.sleep(0.2)
 
     if not is_port_in_use(PORT):
         log("Web Server 启动失败", "FAIL")
+        server_process.kill()
         if os.path.exists(temp_csv):
             os.remove(temp_csv)
         return False
+
+    config_path = os.path.join(DATA_DIR, "config.json")
+    orig_config_bytes = None
+    if os.path.exists(config_path):
+        with open(config_path, "rb") as f:
+            orig_config_bytes = f.read()
 
     try:
         st, content = http_get("/")
@@ -176,6 +227,34 @@ def run_all_tests():
                         undeclared.append((idx + 1, vn))
             assert_test(f"测试 4: JS 严格模式检查 ({jf})", len(undeclared) == 0, f"未声明变量: {undeclared}")
 
+        # 图表照片叠加功能完整性静态断言
+        with open(os.path.join(js_dir, "app.js"), "r", encoding="utf-8") as f:
+            app_js_code = f.read()
+        with open(os.path.join(js_dir, "chart.js"), "r", encoding="utf-8") as f:
+            chart_js_code = f.read()
+        assert_test(
+            "测试 4.1: setShowChartPhotos 已实现且接通重绘",
+            "window.setShowChartPhotos = () => {};" not in app_js_code
+            and "showChartPhotos = !!enabled" in app_js_code
+            and "renderCurrentChart(true)" in app_js_code,
+        )
+        assert_test(
+            "测试 4.2: chart.js 包含照片散点叠加与交互事件",
+            "buildPhotoScatterPoints" in chart_js_code
+            and "PHOTO_SERIES_NAME" in chart_js_code
+            and "onPhotoHover" in chart_js_code
+            and "onPhotoClick" in chart_js_code,
+        )
+        assert_test(
+            "测试 4.3: chart.js 衰减比 Y 轴使用动态自适应范围",
+            "computeRatioAxisBounds" in chart_js_code
+            and "name: '衰减比(%)', min: 0, max: 100" not in chart_js_code,
+        )
+        assert_test(
+            "测试 4.4: chart.js 已移除 5V母线 仅保留温度与衰减比双联图",
+            "5V母线" not in chart_js_code and "gridIndex: 2" not in chart_js_code,
+        )
+
         st, data = http_get("/api/available_dates")
         dates = json.loads(data.decode("utf-8"))
         assert_test("测试 5: GET /api/available_dates 包含测试日期", st == 200 and test_date_iso in dates)
@@ -187,7 +266,7 @@ def run_all_tests():
         st, data = http_get(f"/api/history?date={test_date_iso}&cool_skip=0&cool_mid=10&cool_end=30&ratio_liquid=0.52&ratio_empty=0.46&downsample=1")
         hist = json.loads(data.decode("utf-8"))
         assert_test(
-            "测试 7: GET /api/history 热脉冲三通道与重演结果",
+            "测试 7: GET /api/history 向下兼容单套全局参数",
             st == 200
             and hist["total_points"] == 120
             and hist["ch1"]["sim_state"][-1] == STATE_EMPTY
@@ -196,11 +275,67 @@ def run_all_tests():
             f"pts={hist['total_points']}, ch1_cycles={len(hist['ch1']['cycles'])}",
         )
 
-        # SSE 流握手测试
-        req = urllib.request.Request(f"{BASE_URL}/api/stream?cool_skip=0&cool_mid=10&cool_end=30")
+        # 测试 7.1: 自动按 CSV probe 区分三通道默认参数（CH1/CH2=steel, CH3=ceramic）
+        # 先确保无残留自定义参数干扰
+        for ch_i in (1, 2, 3):
+            http_post_json("/api/channel_params/reset", {"channel": ch_i})
+        st, data = http_get(f"/api/history?date={test_date_iso}&downsample=1")
+        hist_auto = json.loads(data.decode("utf-8"))
+        assert_test(
+            "测试 7.1: 未传参数时自动按 CSV probe 匹配各通道预设 (CH1=steel, CH3=ceramic)",
+            st == 200
+            and hist_auto["ch1"]["params"]["cool_end"] == 30
+            and hist_auto["ch1"]["params"]["ratio_liquid"] == 0.52
+            and hist_auto["ch3"]["params"]["cool_skip"] == 10
+            and hist_auto["ch3"]["params"]["cool_end"] == 60
+            and hist_auto["ch3"]["params"]["ratio_liquid"] == 0.75,
+            f"ch1={hist_auto['ch1']['params']}, ch3={hist_auto['ch3']['params']}",
+        )
+
+        # 测试 7.2: 独立保存 CH1 与 CH3 参数到 config.json，验证互不干扰
+        st1, _ = http_post_json("/api/channel_params", {
+            "channel": 1,
+            "params": {"cool_skip": 2, "cool_mid": 12, "cool_end": 35, "ratio_liquid": 0.60, "ratio_empty": 0.50},
+        })
+        st2, _ = http_post_json("/api/channel_params", {
+            "channel": 3,
+            "params": {"cool_skip": 8, "cool_mid": 25, "cool_end": 55, "ratio_liquid": 0.78, "ratio_empty": 0.72},
+        })
+        st3, data = http_get(f"/api/history?date={test_date_iso}&downsample=1")
+        hist_indep = json.loads(data.decode("utf-8"))
+        assert_test(
+            "测试 7.2: 通道独立参数保存与重演互不干扰",
+            st1 == 200 and st2 == 200 and st3 == 200
+            and hist_indep["ch1"]["params"]["cool_end"] == 35
+            and hist_indep["ch1"]["params"]["ratio_liquid"] == 0.6
+            and hist_indep["ch2"]["params"]["cool_end"] == 30
+            and hist_indep["ch3"]["params"]["cool_end"] == 55
+            and hist_indep["ch3"]["params"]["ratio_liquid"] == 0.78,
+            f"ch1={hist_indep['ch1']['params']}, ch2={hist_indep['ch2']['params']}, ch3={hist_indep['ch3']['params']}",
+        )
+
+        # 测试 7.3: 重置 CH1 后仅 CH1 恢复 probe 预设，CH3 保留自定义参数
+        st_rst, _ = http_post_json("/api/channel_params/reset", {"channel": 1})
+        st_after, data = http_get(f"/api/history?date={test_date_iso}&downsample=1")
+        hist_after = json.loads(data.decode("utf-8"))
+        assert_test(
+            "测试 7.3: 重置单通道参数不影响其他通道",
+            st_rst == 200 and st_after == 200
+            and hist_after["ch1"]["params"]["cool_end"] == 30
+            and hist_after["ch3"]["params"]["cool_end"] == 55,
+            f"ch1={hist_after['ch1']['params']}, ch3={hist_after['ch3']['params']}",
+        )
+
+        # SSE 流握手测试（携带独立 ch_params）
+        import urllib.parse
+        ch_q = urllib.parse.quote(json.dumps({
+            "ch1": {"cool_skip": 0, "cool_mid": 10, "cool_end": 30, "ratio_liquid": 0.52, "ratio_empty": 0.46},
+            "ch3": {"cool_skip": 10, "cool_mid": 30, "cool_end": 60, "ratio_liquid": 0.75, "ratio_empty": 0.70},
+        }))
+        req = urllib.request.Request(f"{BASE_URL}/api/stream?ch_params={ch_q}")
         with urllib.request.urlopen(req, timeout=5) as resp:
             first_line = resp.readline().decode("utf-8").strip()
-            assert_test("测试 8: GET /api/stream SSE 握手", resp.status == 200 and "event: ready" in first_line, first_line)
+            assert_test("测试 8: GET /api/stream 独立通道参数 SSE 握手", resp.status == 200 and "event: ready" in first_line, first_line)
 
     finally:
         if server_process:
@@ -211,6 +346,11 @@ def run_all_tests():
                 server_process.kill()
         if os.path.exists(temp_csv):
             os.remove(temp_csv)
+        if orig_config_bytes is not None:
+            with open(config_path, "wb") as f:
+                f.write(orig_config_bytes)
+        elif os.path.exists(config_path):
+            os.remove(config_path)
 
     print("=" * 64)
     print(f"  自测汇总: {passed_tests}/{total_tests} 通过")

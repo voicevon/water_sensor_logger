@@ -86,13 +86,41 @@ export async function setAutoCaptureState(enabled) {
     return await res.json();
 }
 
+export async function fetchChannelParams() {
+    try {
+        const res = await fetch('/api/channel_params');
+        return await res.json();
+    } catch (err) {
+        console.error("加载通道参数失败:", err);
+        return { channel_params: {}, presets: {} };
+    }
+}
+
+export async function saveChannelParams(channel, params) {
+    const res = await fetch('/api/channel_params', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel, params })
+    });
+    return await res.json();
+}
+
+export async function resetChannelParams(channel) {
+    const res = await fetch('/api/channel_params/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel })
+    });
+    return await res.json();
+}
+
 export async function fetchHistoryData(queryParams) {
     const query = new URLSearchParams(queryParams).toString();
     const res = await fetch(`/api/history?${query}`);
     return await res.json();
 }
 
-export function createEventSourceStream(queryParams) {
+export function createEventSourceStream(queryParams = {}) {
     const query = new URLSearchParams(queryParams).toString();
-    return new EventSource(`/api/stream?${query}`);
+    return new EventSource(query ? `/api/stream?${query}` : '/api/stream');
 }
