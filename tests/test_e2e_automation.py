@@ -207,6 +207,15 @@ def run_all_tests():
         html_str = content.decode("utf-8")
         assert_test("测试 2.1: GET / (200 OK)", st == 200)
         assert_test("测试 2.2: 核心热脉冲 DOM 元素存在", 'id="chart"' in html_str and 'id="preset-select"' in html_str and 'id="skip-slider"' in html_str)
+        assert_test(
+            "测试 2.3: 已移除底部照片记录卡片并保留图表照片弹窗与悬停预览",
+            'id="photo-card"' not in html_str
+            and 'id="photo-strip"' not in html_str
+            and "照片记录" not in html_str
+            and 'id="photo-modal"' in html_str
+            and 'id="photo-hover"' in html_str
+            and 'height: 680px;' in html_str,
+        )
 
         for s_url in ["/static/js/echarts.min.js", "/static/css/style.css", "/static/js/app.js", "/static/js/chart.js", "/static/js/api.js", "/static/js/modal.js"]:
             st, data = http_get(s_url)
@@ -233,10 +242,11 @@ def run_all_tests():
         with open(os.path.join(js_dir, "chart.js"), "r", encoding="utf-8") as f:
             chart_js_code = f.read()
         assert_test(
-            "测试 4.1: setShowChartPhotos 已实现且接通重绘",
+            "测试 4.1: setShowChartPhotos 已实现且接通重绘，且已移除 renderPhotoStrip",
             "window.setShowChartPhotos = () => {};" not in app_js_code
             and "showChartPhotos = !!enabled" in app_js_code
-            and "renderCurrentChart(true)" in app_js_code,
+            and "renderCurrentChart(true)" in app_js_code
+            and "renderPhotoStrip" not in app_js_code,
         )
         assert_test(
             "测试 4.2: chart.js 包含照片散点叠加与交互事件",

@@ -192,30 +192,11 @@ async function fetchData(preserveZoom = false) {
 
         renderCurrentChart(preserveZoom);
         updateMetrics();
-        renderPhotoStrip(currentPhotos);
         setStatus(`已加载 ${data.total_points || 0} 秒`, liveMode);
     } catch (err) {
         console.error('加载热脉冲历史数据失败:', err);
         setStatus('加载失败');
     }
-}
-
-function renderPhotoStrip(photos) {
-    const card = document.getElementById('photo-card');
-    const strip = document.getElementById('photo-strip');
-    const count = document.getElementById('photo-count');
-    if (!card || !strip) return;
-    if (!photos || photos.length === 0) {
-        card.style.display = 'none';
-        return;
-    }
-    card.style.display = 'block';
-    if (count) count.textContent = `共 ${photos.length} 张`;
-    strip.innerHTML = photos.map(p => (
-        `<div class="photo-item" onclick="openPhotoModal('${p.url}','${p.timestamp}')">` +
-        `<img class="photo-thumb" src="${p.url}" loading="lazy" alt="${p.filename}">` +
-        `<div class="photo-time">${p.timestamp.slice(11)}</div></div>`
-    )).join('');
 }
 
 function stopLiveStream() {
