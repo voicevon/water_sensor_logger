@@ -11,8 +11,8 @@ const PRESETS = {
 };
 
 const CHANNEL_NAMES = {
-    1: 'CH1 碳源',
-    2: 'CH2 次氯酸钠',
+    1: 'CH1 次氯酸钠',
+    2: 'CH2 碳源',
     3: 'CH3 聚合氯化铁'
 };
 

@@ -216,6 +216,13 @@ def run_all_tests():
             and 'id="photo-hover"' in html_str
             and 'height: 680px;' in html_str,
         )
+        assert_test(
+            "测试 2.4: 观测通道名称正确 (CH1 次氯酸钠, CH2 碳源, CH3 聚合氯化铁)",
+            'onclick="switchChannel(1)">CH1 次氯酸钠</button>' in html_str
+            and 'onclick="switchChannel(2)">CH2 碳源</button>' in html_str
+            and 'onclick="switchChannel(3)">CH3 聚合氯化铁</button>' in html_str
+            and '>CH1 次氯酸钠</span>' in html_str,
+        )
 
         for s_url in ["/static/js/echarts.min.js", "/static/css/style.css", "/static/js/app.js", "/static/js/chart.js", "/static/js/api.js", "/static/js/modal.js"]:
             st, data = http_get(s_url)
@@ -247,6 +254,12 @@ def run_all_tests():
             and "showChartPhotos = !!enabled" in app_js_code
             and "renderCurrentChart(true)" in app_js_code
             and "renderPhotoStrip" not in app_js_code,
+        )
+        assert_test(
+            "测试 4.1.1: app.js CHANNEL_NAMES 通道名称正确 (CH1 次氯酸钠, CH2 碳源)",
+            "1: 'CH1 次氯酸钠'" in app_js_code
+            and "2: 'CH2 碳源'" in app_js_code
+            and "3: 'CH3 聚合氯化铁'" in app_js_code,
         )
         assert_test(
             "测试 4.2: chart.js 包含照片散点叠加与交互事件",
